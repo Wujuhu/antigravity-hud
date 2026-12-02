@@ -11,8 +11,10 @@
  *      `resetTime` is empty or sliding.
  *   2. Cycle Activation (`idleFull -> active`): on first real consumption (< 0.9999),
  *      `cycleStartMs` locks onto the exact activation moment (`resetTimeMs - windowMs`).
- *   3. Natural Reset vs. Official Early Manual Reset (when resetTime jumps forward).
- *   4. Major Official Partial Top-up (>= +20% jump without reaching 1.0).
+ *   3. Natural Reset vs. Official Early Full Reset (official resets always restore
+ *      to 100%, never partial mid-cycle top-ups).
+ *   4. Two-sample confirmation for unexpected mid-cycle jumps to 100% so transient
+ *      single-sample RPC glitches never wipe an active baseline.
  *
  * Background updates perform O(1) numeric comparisons only and never read
  * transcript files.
@@ -25,7 +27,7 @@ import { atomicWriteJson } from './config.mjs';
 export const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
 export const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
-const ANCHOR_SCHEMA_VERSION = 3;
+const ANCHOR_SCHEMA_VERSION = 4;
 const FULL_THRESHOLD = 0.9999;
 const START_DRIFT_HEAL_MS = 5 * 60 * 1000; // Heal full-anchor cycleStartMs drifting > 5m behind resetTime - window
 const WEEKLY_RESET_SHIFT_MS = 60 * 60 * 1000; // > 1 hour jump in weekly resetTime
@@ -71,6 +73,38 @@ export function toResetTimeMs(bucket, nowMs = Date.now()) {
   return null;
 }
 
+function isSameCycleReset(a, b, resetShiftMs) {
+  return a != null && b != null && Math.abs(Number(a) - Number(b)) <= resetShiftMs;
+}
+
+function stripPending(anchor) {
+  if (!anchor || typeof anchor !== 'object' || !('pendingTransition' in anchor)) {
+    return anchor;
+  }
+  const { pendingTransition: _pending, ...clean } = anchor;
+  return clean;
+}
+
+function shouldHealFalseManualReset({ prev, frac, resetTimeMs, windowMs, resetShiftMs, nowMs }) {
+  if (!prev || prev.idleFull || resetTimeMs === null) return false;
+  if (Number(prev.v || 1) >= ANCHOR_SCHEMA_VERSION) return false;
+  if (prev.reason !== 'manual_reset') return false;
+  if (Number(prev.anchorFraction ?? 1) < FULL_THRESHOLD) return false;
+  if (prev.resetTimeMs !== null && !isSameCycleReset(resetTimeMs, prev.resetTimeMs, resetShiftMs)) {
+    return false;
+  }
+  const inferredStart = resetTimeMs - windowMs;
+  const prevStart = Number(prev.cycleStartMs || 0);
+  if (!(inferredStart <= nowMs && prevStart > inferredStart + START_DRIFT_HEAL_MS)) {
+    return false;
+  }
+  // A transient 1.0 glitch mid-cycle locks cycleStartMs near nowMs with anchorFraction=1
+  // while remainingFraction immediately falls back to a deeply used level (>= 20% used).
+  const usedFrac = 1 - frac;
+  const observedSpanMs = Math.max(0, Number(prev.lastObservedAtMs || nowMs) - prevStart);
+  return usedFrac >= MANUAL_RESET_RISE_THRESHOLD && observedSpanMs < windowMs * 0.25;
+}
+
 function shouldHealDriftedFullStart({ prev, resetTimeMs, windowMs, resetShiftMs, nowMs }) {
   if (!prev || prev.idleFull || resetTimeMs === null) return false;
   if (Number(prev.anchorFraction ?? 1) < FULL_THRESHOLD) return false;
@@ -89,6 +123,7 @@ function updateSingleBucketAnchor({
   windowMs,
   resetShiftMs,
   nowMs,
+  sampleAtMs,
 }) {
   const frac = toFiniteFraction(bucket);
   if (frac === null) {
@@ -96,6 +131,10 @@ function updateSingleBucketAnchor({
   }
   const resetTimeMs = toResetTimeMs(bucket, nowMs);
   const isFullNow = frac >= FULL_THRESHOLD;
+  const effectiveSampleAtMs =
+    Number.isFinite(Number(sampleAtMs)) && Number(sampleAtMs) > 0
+      ? Number(sampleAtMs)
+      : nowMs;
 
   // Case 0: Cold start (first time seeing this bucket)
   if (!prev) {
@@ -135,12 +174,12 @@ function updateSingleBucketAnchor({
     };
   }
 
-  // Migration self-heal #1: recover v1 anchors falsely truncated to `partial_topup`
-  // by the legacy 0.5% rise threshold while the actual window never reset.
+  // Migration self-heal #1: recover any legacy v1-v3 `partial_topup` anchors back to
+  // `natural_window` (official resets always restore to 100%, never partial top-ups).
   if (
     !isFullNow &&
     prev.reason === 'partial_topup' &&
-    Number(prev.v || 1) < 2 &&
+    Number(prev.v || 1) < ANCHOR_SCHEMA_VERSION &&
     resetTimeMs !== null &&
     resetTimeMs - windowMs <= nowMs &&
     (prev.resetTimeMs === null || Math.abs(resetTimeMs - prev.resetTimeMs) <= resetShiftMs)
@@ -163,11 +202,33 @@ function updateSingleBucketAnchor({
 
   // Migration self-heal #2: recover v1/v2 full-baseline natural/activated anchors whose
   // `cycleStartMs` drifted later than `resetTimeMs - windowMs`, without touching
-  // genuine `manual_reset` or `partial_topup` anchors or cross-cycle transitions.
+  // genuine `manual_reset` anchors or cross-cycle transitions.
   if (
     !isFullNow &&
     Number(prev.v || 1) < ANCHOR_SCHEMA_VERSION &&
     shouldHealDriftedFullStart({ prev, resetTimeMs, windowMs, resetShiftMs, nowMs })
+  ) {
+    return {
+      anchor: {
+        v: ANCHOR_SCHEMA_VERSION,
+        cycleStartMs: resetTimeMs - windowMs,
+        resetTimeMs,
+        anchorFraction: 1.0,
+        lastFraction: frac,
+        lastObservedAtMs: nowMs,
+        idleFull: false,
+        reason: 'natural_window',
+      },
+      changed: true,
+      shouldPersist: true,
+    };
+  }
+
+  // Migration self-heal #3: recover v1-v3 anchors falsely locked to `manual_reset`
+  // when a single transient 1.0 sample interrupted an already-active cycle.
+  if (
+    !isFullNow &&
+    shouldHealFalseManualReset({ prev, frac, resetTimeMs, windowMs, resetShiftMs, nowMs })
   ) {
     return {
       anchor: {
@@ -190,7 +251,7 @@ function updateSingleBucketAnchor({
     if (prev.idleFull) {
       return {
         anchor: {
-          ...prev,
+          ...stripPending(prev),
           lastFraction: frac,
           lastObservedAtMs: nowMs,
         },
@@ -200,6 +261,51 @@ function updateSingleBucketAnchor({
     }
     const oldResetReached =
       prev.resetTimeMs !== null && nowMs >= prev.resetTimeMs - 60_000;
+    const resetTimeAdvanced =
+      resetTimeMs !== null &&
+      prev.resetTimeMs !== null &&
+      resetTimeMs - prev.resetTimeMs > resetShiftMs;
+
+    // Natural cycle expiry or authoritative server resetTime jump commits immediately.
+    // An unexpected mid-cycle jump to 1.0 requires a second independent sample
+    // (different `fetchedAtMs` / `sampleAtMs`) so single-sample RPC glitches never
+    // overwrite an active cycle baseline, and once confirmed it never rolls back.
+    if (!oldResetReached && !resetTimeAdvanced) {
+      const pending = prev.pendingTransition;
+      if (!pending) {
+        return {
+          anchor: {
+            ...prev,
+            pendingTransition: {
+              kind: 'manual_reset',
+              firstObservedAtMs: nowMs,
+              firstSampleAtMs: effectiveSampleAtMs,
+            },
+          },
+          changed: false,
+          shouldPersist: false,
+        };
+      }
+      if (effectiveSampleAtMs === pending.firstSampleAtMs) {
+        return { anchor: prev, changed: false, shouldPersist: false };
+      }
+      return {
+        anchor: {
+          v: ANCHOR_SCHEMA_VERSION,
+          cycleStartMs: pending.firstObservedAtMs,
+          resetTimeMs: null,
+          prevResetTimeMs: prev.resetTimeMs ?? null,
+          anchorFraction: 1.0,
+          lastFraction: frac,
+          lastObservedAtMs: nowMs,
+          idleFull: true,
+          reason: 'manual_reset',
+        },
+        changed: true,
+        shouldPersist: true,
+      };
+    }
+
     return {
       anchor: {
         v: ANCHOR_SCHEMA_VERSION,
@@ -225,9 +331,7 @@ function updateSingleBucketAnchor({
     const enteredFullAt = Number(prev.cycleStartMs || 0);
     const sameCycleManualRefill =
       prev.reason === 'manual_reset' &&
-      prev.prevResetTimeMs != null &&
-      resetTimeMs !== null &&
-      Math.abs(resetTimeMs - Number(prev.prevResetTimeMs)) <= resetShiftMs &&
+      isSameCycleReset(resetTimeMs, prev.prevResetTimeMs, resetShiftMs) &&
       inferredStart !== null &&
       inferredStart < enteredFullAt - 60_000;
     const cycleStartMs =
@@ -300,49 +404,61 @@ function updateSingleBucketAnchor({
     };
   }
 
-  // Case 4: Active cycle — official major partial top-up (>= 20% upward jump without reaching full)
-  const isPartialTopUp = frac > Number(prev.lastFraction ?? 1) + MANUAL_RESET_RISE_THRESHOLD;
-  if (isPartialTopUp) {
+  // Case 4: Active cycle — official resets only ever restore to 100% (never partial top-ups).
+  // If a pending 1.0 manual_reset was waiting for its 2nd independent sample and the user
+  // already spent slightly from 100% before that 2nd sample arrived (still >= +20% above
+  // the pre-reset level), confirm the 100% manual_reset immediately. Otherwise discard any
+  // unconfirmed single-sample glitch and keep the existing cycle baseline intact.
+  const pending = prev.pendingTransition;
+  if (
+    pending &&
+    pending.kind === 'manual_reset' &&
+    effectiveSampleAtMs !== pending.firstSampleAtMs &&
+    frac > Number(prev.lastFraction ?? 1) + MANUAL_RESET_RISE_THRESHOLD
+  ) {
     return {
       anchor: {
         v: ANCHOR_SCHEMA_VERSION,
-        cycleStartMs: nowMs,
+        cycleStartMs: pending.firstObservedAtMs,
         resetTimeMs: resetTimeMs ?? prev.resetTimeMs,
-        anchorFraction: frac,
+        anchorFraction: 1.0,
         lastFraction: frac,
         lastObservedAtMs: nowMs,
         idleFull: false,
-        reason: 'partial_topup',
+        reason: 'manual_reset',
       },
       changed: true,
       shouldPersist: true,
     };
   }
 
-  // Case 5: Normal consumption inside current active cycle (tolerates minor non-reset rebounds)
-  const drop = Number(prev.lastFraction ?? frac) - frac;
-  const updatedReset = resetTimeMs !== null ? resetTimeMs : prev.resetTimeMs;
+  const basePrev =
+    pending && effectiveSampleAtMs !== pending.firstSampleAtMs
+      ? stripPending(prev)
+      : prev;
+  const updatedReset = resetTimeMs !== null ? resetTimeMs : basePrev.resetTimeMs;
+  const drop = Number(basePrev.lastFraction ?? frac) - frac;
   const shouldAlignNaturalStart = shouldHealDriftedFullStart({
-    prev,
+    prev: basePrev,
     resetTimeMs: updatedReset,
     windowMs,
     resetShiftMs,
     nowMs,
   });
-  const nextCycleStartMs = shouldAlignNaturalStart ? updatedReset - windowMs : prev.cycleStartMs;
+  const nextCycleStartMs = shouldAlignNaturalStart ? updatedReset - windowMs : basePrev.cycleStartMs;
   const shouldPersist =
     drop >= PERSIST_DROP_DELTA ||
-    updatedReset !== prev.resetTimeMs ||
+    updatedReset !== basePrev.resetTimeMs ||
     shouldAlignNaturalStart ||
-    Number(prev.v || 1) < ANCHOR_SCHEMA_VERSION;
+    Number(basePrev.v || 1) < ANCHOR_SCHEMA_VERSION;
   const changed =
-    frac !== prev.lastFraction ||
-    updatedReset !== prev.resetTimeMs ||
+    frac !== basePrev.lastFraction ||
+    updatedReset !== basePrev.resetTimeMs ||
     shouldAlignNaturalStart;
 
   return {
     anchor: {
-      ...prev,
+      ...basePrev,
       v: ANCHOR_SCHEMA_VERSION,
       cycleStartMs: nextCycleStartMs,
       resetTimeMs: updatedReset,
@@ -359,11 +475,21 @@ function updateSingleBucketAnchor({
  * Pure state transition: independently update weekly and 5h anchors from observed quota groups.
  * Returns `{ anchors, changed, shouldPersist }`.
  */
-export function updateAnchorsFromQuotaGroups(currentAnchors = {}, quotaGroups = [], nowMs = Date.now()) {
+export function updateAnchorsFromQuotaGroups(
+  currentAnchors = {},
+  quotaGroups = [],
+  nowMs = Date.now(),
+  { fetchedAtMs = null } = {},
+) {
   const next = {};
   for (const [k, v] of Object.entries(currentAnchors || {})) {
     if (v && typeof v === 'object') next[k] = { ...v };
   }
+
+  const sampleAtMs =
+    Number.isFinite(Number(fetchedAtMs)) && Number(fetchedAtMs) > 0
+      ? Number(fetchedAtMs)
+      : nowMs;
 
   let changed = false;
   let shouldPersist = false;
@@ -381,6 +507,7 @@ export function updateAnchorsFromQuotaGroups(currentAnchors = {}, quotaGroups = 
         windowMs: SEVEN_DAYS_MS,
         resetShiftMs: WEEKLY_RESET_SHIFT_MS,
         nowMs,
+        sampleAtMs,
       });
       if (res.anchor) next[wkKey] = res.anchor;
       if (res.changed) changed = true;
@@ -396,6 +523,7 @@ export function updateAnchorsFromQuotaGroups(currentAnchors = {}, quotaGroups = 
         windowMs: FIVE_HOURS_MS,
         resetShiftMs: FIVE_HOUR_RESET_SHIFT_MS,
         nowMs,
+        sampleAtMs,
       });
       if (res.anchor) next[fhKey] = res.anchor;
       if (res.changed) changed = true;
@@ -404,6 +532,14 @@ export function updateAnchorsFromQuotaGroups(currentAnchors = {}, quotaGroups = 
   }
 
   return { anchors: next, changed, shouldPersist };
+}
+
+function serializeAnchorsForDisk(anchors = {}) {
+  const out = {};
+  for (const [k, v] of Object.entries(anchors || {})) {
+    if (v && typeof v === 'object') out[k] = stripPending(v);
+  }
+  return out;
 }
 
 /**
@@ -430,12 +566,12 @@ export function createQuotaAnchorStore(dataDir) {
     return anchors;
   }
 
-  function observe(quotaGroups = [], nowMs = Date.now()) {
+  function observe(quotaGroups = [], nowMs = Date.now(), opts = {}) {
     const current = loadSync();
-    const res = updateAnchorsFromQuotaGroups(current, quotaGroups, nowMs);
+    const res = updateAnchorsFromQuotaGroups(current, quotaGroups, nowMs, opts);
     anchors = res.anchors;
     if (res.shouldPersist) {
-      atomicWriteJson(anchorFile, anchors).catch(() => {});
+      atomicWriteJson(anchorFile, serializeAnchorsForDisk(anchors)).catch(() => {});
     }
     return anchors;
   }

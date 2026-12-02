@@ -177,7 +177,9 @@ async function syncOnce({ forceQuota = false } = {}) {
     // O(1) in-memory anchor check (never reads transcript logs) so ad-hoc/natural
     // quota resets are captured immediately even while the sidecar panel is closed.
     if (primarySnapshot?.quota?.available && Array.isArray(primarySnapshot.quota.groups)) {
-      quotaAnchorStore.observe(primarySnapshot.quota.groups);
+      quotaAnchorStore.observe(primarySnapshot.quota.groups, Date.now(), {
+        fetchedAtMs: primarySnapshot.quota.fetchedAtMs,
+      });
     }
 
     // Reset outage tracking immediately once CDP injection is healthy again (pure O(1) in-memory)
@@ -314,7 +316,9 @@ function buildStatePayload({ includeWeekly = false, forceWeekly = false } = {}) 
   if (includeWeekly) {
     // On-demand calculation: runs ONLY when the sidecar UI panel is open and querying
     const quotaGroups = latestSnapshot?.quota?.groups || [];
-    const anchors = quotaAnchorStore.observe(quotaGroups);
+    const anchors = quotaAnchorStore.observe(quotaGroups, Date.now(), {
+      fetchedAtMs: latestSnapshot?.quota?.fetchedAtMs,
+    });
     const weeklyUsage = scanWeeklyLocalUsage({
       anchors,
       quotaGroups,
