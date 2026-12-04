@@ -1,12 +1,7 @@
 {
   "name": "agy-hud",
   "displayName": "AGY HUD",
-  "description": "Minimal Antigravity composer HUD displaying customizable live context, token usage, generation speed, cache hit rate, and quota with hover breakdown cards.",
-  "version": "1.1.2",
-  "logo": "assets/logo.svg",
-  "suggestedPrompts": [
-    "打开 AGY HUD 设置面板查看实时遥测与排序配置",
-    "检查当前对话上下文占用、缓存命中率与生成速率",
-    "生成当前系统的 Antigravity CDP 快捷启动器"
-  ]
+  "description": "Antigravity 输入栏状态监控与界面增强插件：实时展示上下文占比、生成速度、缓存命中率、剩余额度与每轮消耗，支持悬停详情卡、排版间距调节及 5h / 周额度估算。",
+  "version": "1.1.5",
+  "logo": "assets/logo.svg"
 }

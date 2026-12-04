@@ -3,7 +3,7 @@
   "args": ["main.mjs"],
   "restart_policy": "always",
   "display_name": "AGY HUD",
-  "description": "Minimal composer telemetry HUD (context, tokens, speed, cache, quota) with customizable items and ordering.",
+  "description": "侧边栏设置与额度估算面板，用于查看 5h / 周额度估算、自定义输入栏 HUD 与界面排版，以及检查更新和 CDP 状态。",
   "has_web_ui": true,
   "agent_permissions": {
     "allows_user_interactions": false

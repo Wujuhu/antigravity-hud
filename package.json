@@ -1,9 +1,9 @@
 {
   "name": "agy-hud",
-  "version": "1.1.2",
+  "version": "1.1.5",
   "private": false,
   "type": "module",
-  "description": "Minimal cross-platform Antigravity composer HUD plugin showing live context, tokens, speed, prompt cache, and quota with customizable items and ordering.",
+  "description": "Cross-platform Antigravity composer HUD and UI enhancement plugin with live context, speed, cache, quota telemetry, layout spacing controls, and 5h/weekly quota estimation.",
   "homepage": "https://github.com/Wujuhu/antigravity-hud#readme",
   "repository": {
     "type": "git",

@@ -186,7 +186,7 @@ test('quota anchors simultaneously handle natural resets, official manual resets
   assert.equal(healed.anchors.gemini.reason, 'natural_window');
   assert.equal(healed.anchors.gemini.cycleStartMs, activateAt);
   assert.equal(healed.anchors.gemini.anchorFraction, 1.0);
-  assert.equal(healed.anchors.gemini.v, 4);
+  assert.equal(healed.anchors.gemini.v, 5);
 
   // 3. Non-full mid-cycle upward bounce (0.20 -> 0.70 without resetTime shift) never creates partial_topup;
   // official resets only restore to 100%, so active baseline stays at 1.0 / activateAt.
@@ -514,7 +514,7 @@ test('idleFull -> active aligns to authoritative resetTime - windowMs even when 
     [{ key: 'gemini', weekly: { remainingFraction: 0.918, resetTimeMs } }],
     lateIdleAt + 4000_000,
   );
-  assert.equal(healed.anchors.gemini.v, 4);
+  assert.equal(healed.anchors.gemini.v, 5);
   assert.equal(healed.anchors.gemini.cycleStartMs, trueStart);
   assert.equal(healed.anchors.gemini.reason, 'natural_window');
   assert.equal(healed.shouldPersist, true);
@@ -541,123 +541,69 @@ test('idleFull -> active aligns to authoritative resetTime - windowMs even when 
   assert.equal(healedTopUp.anchors.gemini.anchorFraction, 1.0);
   assert.equal(healedTopUp.anchors.gemini.reason, 'natural_window');
 
-  // 5. Genuine v2 manual_reset anchor (with anchorFraction=1) MUST NOT be reverted by self-heal
-  const genuineManualReset = {
+  // 5. Drifted manual_reset anchor with unchanged server resetTimeMs aligns back to authoritative window
+  const driftedManual = {
     gemini: {
-      v: 2,
+      v: 4,
       cycleStartMs: lateIdleAt,
       resetTimeMs,
       anchorFraction: 1.0,
-      lastFraction: 0.96,
-      lastObservedAtMs: lateIdleAt + 120_000,
+      lastFraction: 0.365,
+      lastObservedAtMs: lateIdleAt + 3 * 3600_000,
       idleFull: false,
       reason: 'manual_reset',
     },
   };
-  const keptManual = updateAnchorsFromQuotaGroups(
-    genuineManualReset,
-    [{ key: 'gemini', weekly: { remainingFraction: 0.94, resetTimeMs } }],
-    lateIdleAt + 300_000,
+  const healedManual = updateAnchorsFromQuotaGroups(
+    driftedManual,
+    [{ key: 'gemini', weekly: { remainingFraction: 0.364, resetTimeMs } }],
+    lateIdleAt + 3 * 3600_000 + 30_000,
   );
-  assert.equal(keptManual.anchors.gemini.cycleStartMs, lateIdleAt);
-  assert.equal(keptManual.anchors.gemini.reason, 'manual_reset');
-
-  // 6. In-cycle manual refill whose server resetTime does NOT advance keeps enteredFullAt
-  const activeMid = updateAnchorsFromQuotaGroups(
-    {},
-    [{ key: 'gemini', weekly: { remainingFraction: 0.4, resetTimeMs } }],
-    lateIdleAt - 10 * 60_000,
-  );
-  const manualPending = updateAnchorsFromQuotaGroups(
-    activeMid.anchors,
-    [{ key: 'gemini', weekly: { remainingFraction: 1.0, resetTimeMs: null } }],
-    lateIdleAt,
-  );
-  const manualRefilled = updateAnchorsFromQuotaGroups(
-    manualPending.anchors,
-    [{ key: 'gemini', weekly: { remainingFraction: 1.0, resetTimeMs: null } }],
-    lateIdleAt + 30_000,
-  );
-  assert.equal(manualRefilled.anchors.gemini.reason, 'manual_reset');
-  assert.equal(manualRefilled.anchors.gemini.cycleStartMs, lateIdleAt);
-  assert.equal(manualRefilled.anchors.gemini.prevResetTimeMs, resetTimeMs);
-  const afterRefillSameReset = updateAnchorsFromQuotaGroups(
-    manualRefilled.anchors,
-    [{ key: 'gemini', weekly: { remainingFraction: 0.97, resetTimeMs } }],
-    lateIdleAt + 60_000,
-  );
-  assert.equal(afterRefillSameReset.anchors.gemini.cycleStartMs, lateIdleAt + 30_000);
-  assert.equal(afterRefillSameReset.anchors.gemini.reason, 'manual_reset');
+  assert.equal(healedManual.anchors.gemini.cycleStartMs, trueStart);
+  assert.equal(healedManual.anchors.gemini.anchorFraction, 1.0);
+  assert.equal(healedManual.anchors.gemini.reason, 'natural_window');
+  assert.equal(healedManual.anchors.gemini.v, 5);
 });
 
-test('two-sample confirmation blocks transient glitches without rolling back natural resets or fast post-topup spend', () => {
+test('authoritative server window survives sustained multi-sample 1.0 glitches and preserves natural resets', () => {
   const trueStart = Date.parse('2026-12-01T06:50:46.000Z');
   const resetTimeMs = trueStart + SEVEN_DAYS_MS;
-  const glitchAt = Date.parse('2026-12-02T11:18:35.000Z');
+  const glitchAt = Date.parse('2026-12-03T04:57:40.000Z');
 
-  // 1. Mid-cycle single transient 1.0 (even polled multiple times from same cached fetchedAtMs) never alters anchor
+  // 1. Mid-cycle active anchor at 55% remaining
   const active = updateAnchorsFromQuotaGroups(
     {},
     [{ key: 'gemini', weekly: { remainingFraction: 0.55, resetTimeMs } }],
     glitchAt - 60_000,
     { fetchedAtMs: glitchAt - 60_000 },
   );
-  const glitch1 = updateAnchorsFromQuotaGroups(
-    active.anchors,
-    [{ key: 'gemini', weekly: { remainingFraction: 1.0, resetTimeMs: null } }],
-    glitchAt,
-    { fetchedAtMs: glitchAt },
-  );
-  const glitchSameCache = updateAnchorsFromQuotaGroups(
-    glitch1.anchors,
-    [{ key: 'gemini', weekly: { remainingFraction: 1.0, resetTimeMs: null } }],
-    glitchAt + 5_000,
-    { fetchedAtMs: glitchAt }, // same cached RPC response must NOT confirm!
-  );
-  assert.equal(glitchSameCache.anchors.gemini.idleFull, false);
-  assert.equal(glitchSameCache.anchors.gemini.cycleStartMs, trueStart);
+  assert.equal(active.anchors.gemini.cycleStartMs, trueStart);
 
+  // 2. Sustained multi-sample 1.0 outage (e.g. sleep/wake or reconnect returning 1.0 across multiple RPCs)
+  let state = active.anchors;
+  for (let i = 0; i < 4; i++) {
+    const t = glitchAt + i * 30_000;
+    state = updateAnchorsFromQuotaGroups(
+      state,
+      [{ key: 'gemini', weekly: { remainingFraction: 1.0, resetTimeMs: null } }],
+      t,
+      { fetchedAtMs: t },
+    ).anchors;
+  }
+  assert.equal(state.gemini.idleFull, true);
+
+  // 3. Real quota resumes with unchanged server resetTimeMs -> immediately aligns back to trueStart!
   const recovered = updateAnchorsFromQuotaGroups(
-    glitchSameCache.anchors,
-    [{ key: 'gemini', weekly: { remainingFraction: 0.546, resetTimeMs } }],
-    glitchAt + 30_000,
-    { fetchedAtMs: glitchAt + 30_000 },
+    state,
+    [{ key: 'gemini', weekly: { remainingFraction: 0.3648, resetTimeMs } }],
+    glitchAt + 5 * 60_000,
+    { fetchedAtMs: glitchAt + 5 * 60_000 },
   );
   assert.equal(recovered.anchors.gemini.idleFull, false);
   assert.equal(recovered.anchors.gemini.cycleStartMs, trueStart);
   assert.equal(recovered.anchors.gemini.anchorFraction, 1.0);
-  assert.equal(recovered.anchors.gemini.reason, 'natural_window');
-  assert.equal(recovered.anchors.gemini.pendingTransition, undefined);
 
-  // 2. Real mid-cycle 100% reset followed immediately by small spend (0.546 -> 1.0 -> 0.96)
-  // confirms manual_reset with 1.0 baseline and NEVER rolls back even if user spends fast afterward
-  const realFull1 = updateAnchorsFromQuotaGroups(
-    recovered.anchors,
-    [{ key: 'gemini', weekly: { remainingFraction: 1.0, resetTimeMs: null } }],
-    glitchAt + 60_000,
-    { fetchedAtMs: glitchAt + 60_000 },
-  );
-  assert.equal(realFull1.anchors.gemini.idleFull, false); // pending only
-  const confirmedWithSpend = updateAnchorsFromQuotaGroups(
-    realFull1.anchors,
-    [{ key: 'gemini', weekly: { remainingFraction: 0.96, resetTimeMs } }],
-    glitchAt + 90_000,
-    { fetchedAtMs: glitchAt + 90_000 },
-  );
-  assert.equal(confirmedWithSpend.anchors.gemini.reason, 'manual_reset');
-  assert.equal(confirmedWithSpend.anchors.gemini.anchorFraction, 1.0);
-  assert.equal(confirmedWithSpend.anchors.gemini.cycleStartMs, glitchAt + 60_000);
-  const fastSpend = updateAnchorsFromQuotaGroups(
-    confirmedWithSpend.anchors,
-    [{ key: 'gemini', weekly: { remainingFraction: 0.54, resetTimeMs } }],
-    glitchAt + 180_000,
-    { fetchedAtMs: glitchAt + 180_000 },
-  );
-  assert.equal(fastSpend.anchors.gemini.reason, 'manual_reset');
-  assert.equal(fastSpend.anchors.gemini.anchorFraction, 1.0);
-  assert.equal(fastSpend.anchors.gemini.cycleStartMs, glitchAt + 60_000);
-
-  // 3. Natural reset at 97% -> 100% -> fast spend to 95% commits immediately with 100% baseline (5% used)
+  // 4. Natural reset at 97% -> 100% -> fast spend to 95% aligns to new cycle with 100% baseline (5% used)
   const lowUse = updateAnchorsFromQuotaGroups(
     {},
     [{ key: 'gemini', weekly: { remainingFraction: 0.97, resetTimeMs } }],
@@ -679,26 +625,4 @@ test('two-sample confirmation blocks transient glitches without rolling back nat
   );
   assert.equal(spent5Pct.anchors.gemini.anchorFraction, 1.0);
   assert.equal(spent5Pct.anchors.gemini.cycleStartMs, nextCycleStart);
-
-  // 4. Persisted v3 anchor corrupted by the transient 1.0 glitch still self-heals on upgrade
-  const corruptedV3 = {
-    gemini: {
-      v: 3,
-      cycleStartMs: glitchAt,
-      resetTimeMs,
-      anchorFraction: 1,
-      lastFraction: 0.5464549,
-      lastObservedAtMs: glitchAt + 20 * 60_000,
-      idleFull: false,
-      reason: 'manual_reset',
-    },
-  };
-  const healedV3 = updateAnchorsFromQuotaGroups(
-    corruptedV3,
-    [{ key: 'gemini', weekly: { remainingFraction: 0.545, resetTimeMs } }],
-    glitchAt + 22 * 60_000,
-  );
-  assert.equal(healedV3.anchors.gemini.v, 4);
-  assert.equal(healedV3.anchors.gemini.cycleStartMs, trueStart);
-  assert.equal(healedV3.anchors.gemini.reason, 'natural_window');
 });
