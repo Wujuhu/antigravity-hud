@@ -171,7 +171,7 @@ function protoText(map, key) {
   }
 }
 
-function normalizeModelSlug(rawName) {
+export function normalizeModelSlug(rawName) {
   if (!rawName || typeof rawName !== 'string') return '';
   let s = rawName
     .trim()
@@ -186,7 +186,7 @@ function normalizeModelSlug(rawName) {
   return s;
 }
 
-function isConcreteModelSlug(model) {
+export function isConcreteModelSlug(model) {
   return (
     (model === 'gemini-pro-orchestrator' ||
       model === 'gemini-pro-orchestrator-argon' ||
@@ -198,7 +198,7 @@ function isConcreteModelSlug(model) {
   );
 }
 
-function extractEntryModelSlug(bytes, isStep) {
+export function extractEntryModelSlug(bytes, isStep) {
   if (!(bytes instanceof Uint8Array) || bytes.length === 0) return '';
   try {
     const root = decodeProtoFields(bytes);
@@ -223,8 +223,9 @@ function extractEntryModelSlug(bytes, isStep) {
     const concrete = candidates.find(isConcreteModelSlug);
     if (concrete) return concrete;
 
-    const modelId = protoNum(modelMsg, isStep ? 1 : 3) || primaryUsageId;
-    if (modelId > 0 && MODEL_IDS[modelId]) return MODEL_IDS[modelId];
+    for (const modelId of [protoNum(modelMsg, isStep ? 1 : 3), primaryUsageId]) {
+      if (MODEL_IDS[modelId]) return MODEL_IDS[modelId];
+    }
 
     return candidates.find((n) => n && !/^model[_-]/.test(n)) || '';
   } catch {
@@ -444,10 +445,11 @@ export function listRecentConversations(limit = 20) {
       if (!ID_RE.test(id) || seen.has(id)) continue;
       const logsDir = join(brainRoot, id, '.system_generated', 'logs');
       const fullStat = statOf(join(logsDir, 'transcript_full.jsonl'));
-      const compactStat = fullStat.size >= 0 ? fullStat : statOf(join(logsDir, 'transcript.jsonl'));
-      if (compactStat.size < 0) continue;
+      const compactStat = statOf(join(logsDir, 'transcript.jsonl'));
+      if (!fullStat.isFile && !compactStat.isFile) continue;
       seen.add(id);
-      list.push({ id, appData, mtime: compactStat.mtime, size: compactStat.size });
+      const latest = fullStat.mtime >= compactStat.mtime ? fullStat : compactStat;
+      list.push({ id, appData, mtime: latest.mtime, size: latest.size });
     }
   }
   list.sort((a, b) => b.mtime - a.mtime);
@@ -1160,7 +1162,7 @@ function describeToolCallShort(tc) {
   return { label: name, targetPath: null };
 }
 
-function parseTranscriptSteps(rawText) {
+export function parseTranscriptSteps(rawText) {
   const steps = [];
   if (!rawText) return steps;
   for (const line of rawText.split('\n')) {
@@ -1173,6 +1175,155 @@ function parseTranscriptSteps(rawText) {
     }
   }
   return steps;
+}
+
+export function transcriptStepIndex(step) {
+  const raw = step?.step_index;
+  const idx = typeof raw === 'number' || (typeof raw === 'string' && raw.trim()) ? Number(raw) : -1;
+  return Number.isSafeInteger(idx) && idx >= 0 ? idx : -1;
+}
+
+export function orderTranscriptSteps(steps) {
+  // An unindexed user input is a boundary only in the order it was logged.
+  let latest = -1;
+  let outOfOrder = false;
+  for (const step of steps) {
+    const idx = transcriptStepIndex(step);
+    if (idx < 0) {
+      if (step.type === 'USER_INPUT') return steps;
+    } else {
+      if (idx < latest) outOfOrder = true;
+      latest = idx;
+    }
+  }
+  if (!outOfOrder) return steps;
+  // Other unindexed steps stay at their recorded positions.
+  const indexed = steps.filter((step) => transcriptStepIndex(step) >= 0)
+    .sort((a, b) => transcriptStepIndex(a) - transcriptStepIndex(b));
+  let next = 0;
+  return steps.map((step) => transcriptStepIndex(step) >= 0 ? indexed[next++] : step);
+}
+
+function uniqueTranscriptTimes(steps) {
+  const matches = new Map();
+  for (const step of steps) {
+    const time = transcriptTimeKey(step);
+    if (time) matches.set(time, matches.has(time) ? null : step);
+  }
+  return matches;
+}
+
+function transcriptTimeKey(step) {
+  const ms = typeof step.created_at === 'string' ? Date.parse(step.created_at) : NaN;
+  return Number.isFinite(ms) ? `${step.type}:${ms}` : '';
+}
+
+export function mergeConversationTranscriptSteps(primary, companion, preferCompanion = false) {
+  if (!primary.length || !companion.length) return orderTranscriptSteps(primary.length ? primary : companion);
+  const merged = [];
+  const indexed = new Map();
+  const unindexed = new Map();
+  const sharedTimes = new Map();
+  if (primary.some((step) => transcriptStepIndex(step) < 0) || companion.some((step) => transcriptStepIndex(step) < 0)) {
+    const companionTimes = uniqueTranscriptTimes(companion);
+    for (const [time, a] of uniqueTranscriptTimes(primary)) {
+      const b = companionTimes.get(time);
+      if (!a || !b) continue;
+      const firstIndex = transcriptStepIndex(a);
+      const secondIndex = transcriptStepIndex(b);
+      if (firstIndex < 0 || secondIndex < 0) {
+        const idx = Math.max(firstIndex, secondIndex);
+        sharedTimes.set(a, idx >= 0 ? `${a.type}:${idx}` : `time:${time}`);
+        sharedTimes.set(b, sharedTimes.get(a));
+      }
+    }
+  }
+  const stableKey = (step) => sharedTimes.get(step) ?? (
+    transcriptStepIndex(step) >= 0 ? `${step.type}:${transcriptStepIndex(step)}` : ''
+  );
+  const fingerprint = (step) => JSON.stringify(Object.fromEntries(
+    Object.keys(step).sort().filter((key) => key !== 'step_index').map((key) => [key, step[key]]),
+  ));
+  for (const step of primary) {
+    const key = stableKey(step);
+    if (key) {
+      const pos = indexed.get(key);
+      if (pos !== undefined) {
+        merged[pos] = { ...merged[pos], ...step };
+        continue;
+      }
+      indexed.set(key, merged.length);
+    } else {
+      const fp = fingerprint(step);
+      if (!unindexed.has(fp)) unindexed.set(fp, []);
+      unindexed.get(fp).push(merged.length);
+    }
+    merged.push(step);
+  }
+
+  const counts = new Map();
+  const insertions = new Map();
+  const newIndexed = new Map();
+  let pending = [];
+  let lastMatch = -1;
+  for (const step of companion) {
+    const stable = stableKey(step);
+    const key = stable || fingerprint(step);
+    let pos;
+    if (stable) {
+      pos = indexed.get(key);
+    } else {
+      const occurrence = counts.get(key) ?? 0;
+      counts.set(key, occurrence + 1);
+      pos = unindexed.get(key)?.[occurrence];
+    }
+    if (pos === undefined) {
+      const seen = stable ? newIndexed.get(key) : null;
+      if (seen) {
+        seen.step = { ...seen.step, ...step };
+      } else {
+        const entry = { step };
+        pending.push(entry);
+        if (stable) newIndexed.set(key, entry);
+      }
+      continue;
+    }
+    const prior = merged[pos];
+    merged[pos] = preferCompanion ? { ...prior, ...step } : { ...step, ...prior };
+    const idx = Math.max(transcriptStepIndex(prior), transcriptStepIndex(step));
+    if (idx >= 0 && transcriptStepIndex(merged[pos]) < 0) merged[pos].step_index = idx;
+    if (!merged[pos].model && (prior.model || step.model)) merged[pos].model = prior.model || step.model;
+    if (preferCompanion && prior.created_at) merged[pos].created_at = prior.created_at;
+    // Preserve companion order around shared records, even without numeric indexes.
+    if (pending.length && pos > lastMatch) {
+      insertions.set(pos, pending);
+      pending = [];
+    }
+    lastMatch = Math.max(lastMatch, pos);
+  }
+
+  const steps = [];
+  for (const [pos, step] of merged.entries()) {
+    for (const inserted of insertions.get(pos) ?? []) steps.push(inserted.step);
+    steps.push(step);
+  }
+  for (const entry of pending) steps.push(entry.step);
+  return orderTranscriptSteps(steps);
+}
+
+export function readConversationTranscript(appData, convId) {
+  const logsDir = join(appData, 'brain', convId, '.system_generated', 'logs');
+  const fullPath = join(logsDir, 'transcript_full.jsonl');
+  const compactPath = join(logsDir, 'transcript.jsonl');
+  const full = readCached(fullPath, 128 * 1024 * 1024);
+  const compact = readCached(compactPath, 128 * 1024 * 1024);
+  return {
+    present: full.isFile || compact.isFile,
+    path: full.isFile ? fullPath : compactPath,
+    mtime: Math.max(full.mtime, compact.mtime),
+    size: Math.max(0, full.size) + Math.max(0, compact.size),
+    steps: mergeConversationTranscriptSteps(parseTranscriptSteps(full.text), parseTranscriptSteps(compact.text)),
+  };
 }
 
 function splitPlannerOutput(step, totalOut) {
@@ -1236,37 +1387,11 @@ export async function analyzeConversation(appData, convId, options = {}) {
   const contextLimit =
     Number.isFinite(explicitLimit) && explicitLimit > 0 ? explicitLimit : modelInfo.contextLimit;
 
-  const logsDir = join(appData, 'brain', convId, '.system_generated', 'logs');
-  const fullPath = join(logsDir, 'transcript_full.jsonl');
-  const compactPath = join(logsDir, 'transcript.jsonl');
-  const fullStat = statOf(fullPath);
-  const compactStat = statOf(compactPath);
-  const hasFull = fullStat.isFile && fullStat.size >= 0;
-  const hasCompact = compactStat.isFile && compactStat.size >= 0;
-  const activeTranscriptPath = hasFull ? fullPath : compactPath;
-
-  let steps = [];
-  if (hasFull) {
-    const fullFile = readCached(fullPath, 128 * 1024 * 1024);
-    steps = parseTranscriptSteps(fullFile.text || '');
-    if (hasCompact && compactStat.mtime > fullStat.mtime) {
-      const compactFile = readCached(compactPath, 128 * 1024 * 1024);
-      const compactSteps = parseTranscriptSteps(compactFile.text || '');
-      if (compactSteps.length > steps.length) {
-        steps = steps.concat(compactSteps.slice(steps.length));
-      }
-    }
-  } else if (hasCompact) {
-    const compactFile = readCached(compactPath, 128 * 1024 * 1024);
-    steps = parseTranscriptSteps(compactFile.text || '');
-  }
-
-  if (!hasFull && !hasCompact && !existsSync(join(appData, 'brain', convId))) {
+  const transcript = options.transcript ?? readConversationTranscript(appData, convId);
+  const { steps } = transcript;
+  if (!transcript.present && !existsSync(join(appData, 'brain', convId))) {
     return { conversationId: convId, found: false };
   }
-
-  const transcriptMtime = Math.max(fullStat.mtime || 0, compactStat.mtime || 0);
-  const transcriptSize = Math.max(0, fullStat.size) + Math.max(0, compactStat.size);
 
   // Scan chronologically for PLANNER_RESPONSE steps and explicit CHECKPOINT compactions
   const plannerIndices = [];
@@ -1815,9 +1940,9 @@ export async function analyzeConversation(appData, convId, options = {}) {
     },
     allowedFiles,
     transcriptStats: {
-      path: activeTranscriptPath,
-      mtime: transcriptMtime,
-      size: transcriptSize,
+      path: transcript.path,
+      mtime: transcript.mtime,
+      size: transcript.size,
     },
   };
 }

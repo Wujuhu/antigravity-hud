@@ -25,6 +25,7 @@ import {
   splitModelAndEffort,
   summarizeTurnsSpeed,
 } from '../sidecars/agy_hud/backend/sqlite_metrics.mjs';
+import { computeSpeedMetricsFromSteps } from '../sidecars/agy_hud/backend/speed_tracker.mjs';
 import { installPlugin } from '../scripts/install.mjs';
 import { uninstallPlugin } from '../scripts/uninstall.mjs';
 
@@ -252,4 +253,99 @@ test('sqlite_metrics computes stream TPS with fallback, splits model & effort, a
   assert.equal(multiTurnSpeed.avgTtftSec, 1.75);
   assert.equal(multiTurnSpeed.lastTurnCacheHitPct, 90);
   assert.equal(multiTurnSpeed.avgCacheHitPct, 91.3);
+});
+
+test('Strategy B handles standalone /compact and combined /compact + prompt turns cleanly', () => {
+  // Turn 0 (step 0): standalone /compact -> 5000 out / 50s = 100 e2e tok/s, isCompactOnly=true
+  // Turn 1 (step 10): /compact + follow-up -> combined duration/tokens/cost/cache, reply stream tok/s = 1000/4s = 250
+  const turns = buildPerTurnSummaries(
+    [
+      {
+        idx: -1,
+        maxStepIdx: 1,
+        isCheckpoint: true,
+        modelName: 'Gemini 4 Neon (High)',
+        inTok: 40000,
+        cacheWrite: 0,
+        cacheRead: 360000,
+        outTok: 5000,
+        thinkTok: 0,
+        respTok: 5000,
+        ttft: 0,
+        stream: 0,
+        totDur: 50.0,
+      },
+      {
+        idx: -1,
+        maxStepIdx: 11,
+        isCheckpoint: true,
+        modelName: 'Gemini 4 Neon (High)',
+        inTok: 20000,
+        cacheWrite: 0,
+        cacheRead: 180000,
+        outTok: 4000,
+        thinkTok: 0,
+        respTok: 4000,
+        ttft: 0,
+        stream: 0,
+        totDur: 40.0,
+      },
+      {
+        idx: 1,
+        maxStepIdx: 12,
+        modelName: 'Gemini 4 Neon (High)',
+        inTok: 10000,
+        cacheWrite: 0,
+        cacheRead: 90000,
+        outTok: 1000,
+        thinkTok: 200,
+        respTok: 800,
+        ttft: 2.0,
+        stream: 4.0,
+        totDur: 6.0,
+      },
+    ],
+    [0, 10],
+  );
+
+  assert.equal(turns.length, 2);
+  // Standalone /compact turn
+  assert.equal(turns[0].isCompactOnly, true);
+  assert.equal(turns[0].hasCheckpoint, true);
+  assert.equal(turns[0].totalDurSec, 50);
+  assert.equal(turns[0].totalTokens, 405000);
+  assert.equal(turns[0].cacheHitPct, 90);
+  assert.equal(turns[0].tps, 100);
+  assert.ok(turns[0].totalCostUsd > 0);
+
+  // Combined /compact + reply turn: totals combined, speed kept on reply stream
+  assert.equal(turns[1].isCompactOnly, false);
+  assert.equal(turns[1].hasCheckpoint, true);
+  assert.equal(turns[1].totalDurSec, 46); // 40s compact + 6s reply
+  assert.equal(turns[1].totalTokens, 305000); // 204k + 101k
+  assert.equal(turns[1].cacheHitPct, 90); // (180k + 90k) / 300k
+  assert.equal(turns[1].tps, 250); // reply stream 1000 / 4.0s
+  assert.ok(turns[1].totalCostUsd > 0);
+
+  // Session average speed excludes standalone /compact turn so it stays 250 tok/s
+  const summary = summarizeTurnsSpeed(turns);
+  assert.equal(summary.avgTokPerSec, 250);
+  assert.equal(summary.latestTokPerSec, 250);
+
+  // Fallback transcript speed_tracker aligns with Strategy B
+  const fallback = computeSpeedMetricsFromSteps([
+    { type: 'USER_INPUT', created_at: '2026-12-07T10:00:00.000Z' },
+    { type: 'CHECKPOINT', input_tokens: 10000, cache_read_tokens: 90000, output_tokens: 4000, duration_sec: 40 },
+    { type: 'USER_INPUT', created_at: '2026-12-07T10:02:00.000Z' },
+    { type: 'CHECKPOINT', input_tokens: 10000, cache_read_tokens: 90000, output_tokens: 4000, duration_sec: 40 },
+    { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 1000, cache_read_tokens: 9000, output_tokens: 1000, duration_sec: 5 },
+  ]);
+  assert.equal(fallback.latestTokPerSec, 200);
+  assert.equal(fallback.avgTokPerSec, 200);
+  assert.equal(fallback.lastDurationSec, 45);
+
+  // HUD inject expression includes compact bar mount logic and remains valid JS
+  const expr = buildHudInjectExpression({ turns }, createDefaultConfig());
+  assert.doesNotThrow(() => new Function(expr));
+  assert.match(expr, /agy-compact-turn-bar/);
 });

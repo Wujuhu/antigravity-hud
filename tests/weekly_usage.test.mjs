@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 import {
   FIVE_HOURS_MS,
@@ -12,10 +16,14 @@ import {
   buildWeeklyQuotaEstimates,
   estimateTurnCostUsd,
   normalizeModelRateKey,
+  parseTranscriptStepsText,
+  readTranscriptStepsWithMeta,
   resolveFiveHourCutoffs,
   resolveGroupCutoffs,
   resolveModelRates,
+  scanWeeklyLocalUsage,
 } from '../sidecars/agy_hud/backend/weekly_usage.mjs';
+import { createUsageLedgerStore } from '../sidecars/agy_hud/backend/usage_ledger.mjs';
 
 test('normalizeModelRateKey and resolveModelRates handle effort suffixes and model families', () => {
   assert.equal(normalizeModelRateKey('gemini-4-argon-high'), 'gemini-4-argon');
@@ -625,4 +633,338 @@ test('authoritative server window survives sustained multi-sample 1.0 glitches a
   );
   assert.equal(spent5Pct.anchors.gemini.anchorFraction, 1.0);
   assert.equal(spent5Pct.anchors.gemini.cycleStartMs, nextCycleStart);
+});
+
+test('usage ledger preserves deleted & truncated chats, includes CHECKPOINT tokens, deduplicates mirrored dirs, and prunes expired entries', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-ledger-'));
+  const appDataDir1 = path.join(tmpRoot, 'antigravity-1');
+  const appDataDir2 = path.join(tmpRoot, 'antigravity-2');
+  const dataDir = path.join(tmpRoot, 'plugin_data');
+  const nowMs = Date.parse('2026-12-07T08:00:00.000Z');
+  const tOldInWeek = new Date(nowMs - 48 * 3600_000).toISOString(); // inside 7d weekly, outside 5h
+  const t1 = new Date(nowMs - 40 * 60_000).toISOString();
+  const t2 = new Date(nowMs - 30 * 60_000).toISOString();
+  const t3 = new Date(nowMs - 20 * 60_000).toISOString();
+  const t4 = new Date(nowMs - 10 * 60_000).toISOString();
+  const tExpired = new Date(nowMs - 20 * 24 * 3600_000).toISOString();
+
+  const writeChat = (appDir, convId, lines, filename = 'transcript.jsonl', mtimeMs = nowMs - 5 * 60_000) => {
+    const logDir = path.join(appDir, 'brain', convId, '.system_generated', 'logs');
+    fs.mkdirSync(logDir, { recursive: true });
+    const fp = path.join(logDir, filename);
+    fs.writeFileSync(fp, `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`, 'utf8');
+    const sec = mtimeMs / 1000;
+    fs.utimesSync(fp, sec, sec);
+  };
+
+  let ledger1 = null;
+  let ledger2 = null;
+  try {
+    // 1. CHECKPOINT tracks model even across 0-token PLANNER_RESPONSE switches; invalid created_at is NOT inherited
+    const parsed = parseTranscriptStepsText([
+      JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 1, model: 'gemini-4-neon-high', input_tokens: 100_000, cache_read_tokens: 0, output_tokens: 10_000, created_at: t1 }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 2, model: 'claude-sonnet-4-6-high', input_tokens: 0, cache_read_tokens: 0, output_tokens: 0, created_at: t2 }),
+      JSON.stringify({ type: 'CHECKPOINT', step_index: 3, input_tokens: 400_000, cache_read_tokens: 0, output_tokens: 5_000, created_at: t2 }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 4, model: 'gemini-4-neon-high', input_tokens: 50_000, cache_read_tokens: 0, output_tokens: 5_000, created_at: 'invalid-date' }),
+    ].join('\n'));
+    assert.equal(parsed.length, 3);
+    assert.equal(parsed[1].type, 'CHECKPOINT');
+    assert.equal(parsed[1].model, 'claude-sonnet-4-6-high');
+    assert.equal(parsed[2].tsMs, 0);
+
+    // 2. Coexisting transcript.jsonl (compact) + transcript_full.jsonl (with older 48h history)
+    // in single dir must NOT double-count shared steps AND must capture full-only 48h history.
+    writeChat(appDataDir1, 'conv-keep-01', [
+      { type: 'PLANNER_RESPONSE', step_index: 10, model: 'gemini-4-neon-high', input_tokens: 100_000, cache_read_tokens: 0, output_tokens: 20_000, created_at: t1 },
+    ], 'transcript.jsonl');
+    writeChat(appDataDir1, 'conv-keep-01', [
+      { type: 'PLANNER_RESPONSE', step_index: 10, model: 'gemini-4-neon-high', input_tokens: 100_000, cache_read_tokens: 0, output_tokens: 20_000, created_at: t1 },
+      { type: 'PLANNER_RESPONSE', step_index: 1, model: 'gemini-4-neon-high', input_tokens: 80_000, cache_read_tokens: 0, output_tokens: 20_000, created_at: tOldInWeek },
+    ], 'transcript_full.jsonl');
+
+    // Mirrored case-different ID in second dir (smaller/older) must deduplicate cleanly
+    writeChat(appDataDir2, 'CONV-KEEP-01', [
+      { type: 'PLANNER_RESPONSE', step_index: 10, model: 'gemini-4-neon-high', input_tokens: 100_000, cache_read_tokens: 0, output_tokens: 20_000, created_at: t1 },
+    ], 'transcript.jsonl', nowMs - 10 * 60_000);
+
+    writeChat(appDataDir1, 'conv-delete-01', [
+      { type: 'PLANNER_RESPONSE', step_index: 1, model: 'gemini-4-neon-high', input_tokens: 200_000, cache_read_tokens: 0, output_tokens: 30_000, created_at: t1 },
+      { type: 'CHECKPOINT', step_index: 2, input_tokens: 300_000, cache_read_tokens: 0, output_tokens: 5_000, created_at: t2 },
+      { type: 'PLANNER_RESPONSE', step_index: 0, model: 'gemini-4-neon-high', input_tokens: 50_000, cache_read_tokens: 0, output_tokens: 5_000, created_at: tExpired },
+    ], 'transcript_full.jsonl');
+
+    ledger1 = createUsageLedgerStore(dataDir, { appDataDirs: [appDataDir1, appDataDir2] });
+    ledger1.syncAllConversations(nowMs);
+
+    // Weekly includes 48h-old 100k from transcript_full (755k); 5h excludes it (655k)
+    const beforeDelete = scanWeeklyLocalUsage({
+      appDataDirs: [appDataDir1, appDataDir2],
+      ledgerStore: ledger1,
+      quotaGroups: [{ key: 'gemini' }],
+      nowMs,
+      force: true,
+    });
+    assert.equal(beforeDelete.byGroup.gemini.tokens, 755_000);
+    assert.equal(beforeDelete.byGroupFiveHour.gemini.tokens, 655_000);
+
+    // 3. Log truncation (dropping prior Gemini planner before CHECKPOINT) followed by Claude planner
+    // must keep original Gemini attribution on CHECKPOINT and preserve archived earlier steps
+    writeChat(appDataDir1, 'conv-delete-01', [
+      { type: 'CHECKPOINT', step_index: 2, input_tokens: 300_000, cache_read_tokens: 0, output_tokens: 5_000, created_at: t2 },
+      { type: 'PLANNER_RESPONSE', step_index: 3, model: 'claude-sonnet-4-6-high', input_tokens: 10_000, cache_read_tokens: 0, output_tokens: 5_000, created_at: t3 },
+      { type: 'PLANNER_RESPONSE', step_index: 4, model: 'gemini-4-neon-high', input_tokens: 15_000, cache_read_tokens: 0, output_tokens: 5_000, created_at: t4 },
+    ], 'transcript_full.jsonl', nowMs - 60_000);
+    const afterTruncate = scanWeeklyLocalUsage({
+      appDataDirs: [appDataDir1, appDataDir2],
+      ledgerStore: ledger1,
+      quotaGroups: [{ key: 'gemini' }, { key: 'gpt_claude' }],
+      nowMs,
+      force: true,
+    });
+    assert.equal(afterTruncate.byGroup.gemini.tokens, 775_000); // 755k + 20k (CHECKPOINT stayed gemini!)
+    assert.equal(afterTruncate.byGroupFiveHour.gemini.tokens, 675_000);
+    assert.equal(afterTruncate.byGroup.gpt_claude.tokens, 15_000);
+
+    // 4. Delete conv-delete-01 completely from disk; a second independent ledger instance
+    // sharing the same SQLite DB immediately sees all archived steps without restart loss
+    fs.rmSync(path.join(appDataDir1, 'brain', 'conv-delete-01'), { recursive: true, force: true });
+    ledger2 = createUsageLedgerStore(dataDir, { appDataDirs: [appDataDir1, appDataDir2] });
+    const afterDelete = scanWeeklyLocalUsage({
+      appDataDirs: [appDataDir1, appDataDir2],
+      ledgerStore: ledger2,
+      quotaGroups: [{ key: 'gemini' }, { key: 'gpt_claude' }],
+      nowMs,
+      force: true,
+    });
+    assert.equal(afterDelete.byGroup.gemini.tokens, 775_000);
+    assert.equal(afterDelete.byGroupFiveHour.gemini.tokens, 675_000);
+    assert.equal(afterDelete.byGroup.gpt_claude.tokens, 15_000);
+    assert.equal(ledger2.getStats().totalSteps, 6);
+  } finally {
+    ledger1?.stop();
+    ledger2?.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('locked ledger merges overlapping snapshots by maximum occurrence before and after retry', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-ledger-lock-'));
+  const ledger = createUsageLedgerStore(root);
+  const peer = createUsageLedgerStore(root);
+  let blocker;
+  try {
+    const nowMs = Date.now();
+    const id = 'conv-ledger-lock';
+    const prior = {
+      type: 'PLANNER_RESPONSE', model: 'gemini-4-neon', tsMs: nowMs - 2000, stepIndex: 1,
+      input_tokens: 10, output_tokens: 1,
+    };
+    const repeated = { ...prior, tsMs: nowMs - 1000, stepIndex: 2 };
+    ledger.ingestConversation(id, [prior], 'first', nowMs);
+    blocker = new DatabaseSync(ledger.ledgerFile);
+    blocker.exec('BEGIN IMMEDIATE');
+
+    const start = performance.now();
+    ledger.ingestConversation(id, [prior], 'first', nowMs);
+    ledger.ingestConversation(id, [prior, repeated, repeated], 'second', nowMs);
+    ledger.ingestConversation(id, [prior, repeated], 'third', nowMs);
+    await ledger.flush();
+    const deleted = ledger.getDeletedSteps();
+    assert.deepEqual(deleted.map((step) => step.stepIndex), [1, 2, 2]);
+    assert.ok(performance.now() - start < 1500, 'a contended write should return promptly');
+    blocker.exec('ROLLBACK');
+
+    peer.ingestConversation(id, [prior, repeated], 'third', nowMs);
+    await ledger.flush();
+    assert.equal(ledger.getConversationMeta(id).sig, 'third');
+    assert.deepEqual(ledger.getDeletedSteps().map((step) => step.stepIndex), [1, 2, 2]);
+    assert.equal(ledger.getStats().totalSteps, 3);
+  } finally {
+    blocker?.close();
+    peer.stop();
+    ledger.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('ledger flush drains several batches and replays locked shutdown writes after restart', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-ledger-recovery-'));
+  const ledger = createUsageLedgerStore(root);
+  let restarted;
+  const blocker = new DatabaseSync(ledger.ledgerFile);
+  t.after(() => {
+    blocker.close();
+    ledger.stop();
+    restarted?.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const nowMs = Date.now();
+  const step = {
+    type: 'PLANNER_RESPONSE', model: 'gemini-4-neon', tsMs: nowMs - 1, stepIndex: 1,
+    input_tokens: 10,
+  };
+  const enqueue = (start, end) => {
+    blocker.exec('BEGIN IMMEDIATE');
+    for (let index = start; index < end; index += 1) {
+      ledger.ingestConversation(`conv-recovery-${index}`, [step], 'snapshot', nowMs);
+    }
+  };
+  const recoveryFiles = () => fs.readdirSync(root).filter((name) => /^usage_ledger_pending.*\.json$/.test(name));
+
+  enqueue(0, 35);
+  blocker.exec('ROLLBACK');
+  await ledger.flush({ budgetMs: 1000 });
+  assert.equal(ledger.getStats().totalSteps, 35);
+  assert.deepEqual(recoveryFiles(), []);
+
+  enqueue(35, 54);
+  await ledger.flush({ budgetMs: 1000 });
+  assert.equal(ledger.getStats().totalSteps, 35);
+  assert.equal(recoveryFiles().length, 1);
+  ledger.stop();
+
+  restarted = createUsageLedgerStore(root);
+  assert.equal(restarted.getDeletedSteps().length, 54);
+  assert.equal(recoveryFiles().length, 1);
+  blocker.exec('ROLLBACK');
+  await restarted.flush({ budgetMs: 1000 });
+  assert.equal(restarted.getStats().totalSteps, 54);
+  assert.deepEqual(recoveryFiles(), []);
+
+  blocker.exec('BEGIN IMMEDIATE');
+  restarted.ingestConversation('conv-recovery-budget', [step], 'snapshot', nowMs);
+  blocker.exec('ROLLBACK');
+  await restarted.flush({ budgetMs: 0 });
+  assert.equal(restarted.getStats().totalSteps, 54);
+  assert.equal(recoveryFiles().length, 1);
+  restarted.stop();
+  restarted = createUsageLedgerStore(root);
+  assert.equal(restarted.getStats().totalSteps, 55);
+  assert.deepEqual(recoveryFiles(), []);
+});
+
+test('a full transcript can correct a checkpoint model using evidence beyond ledger retention', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-ledger-old-model-'));
+  const dataDir = path.join(root, 'ledger');
+  const appDataDirs = [root];
+  let ledger = createUsageLedgerStore(dataDir, { appDataDirs });
+  t.after(() => {
+    ledger.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const nowMs = Date.now();
+  const convId = 'conv-old-model-evidence';
+  const logs = path.join(root, 'brain', convId, '.system_generated', 'logs');
+  fs.mkdirSync(logs, { recursive: true });
+  const event = (type, index, ageMs, input_tokens, model) => ({
+    type, step_index: index, input_tokens, model, created_at: new Date(nowMs - ageMs).toISOString(),
+  });
+  const oldPlanner = event('PLANNER_RESPONSE', 1, 15 * 24 * 60 * 60_000, 10, 'claude-sonnet-4-6');
+  const checkpoint = event('CHECKPOINT', 2, 3000, 300);
+  const explicit = event('CHECKPOINT', 3, 2500, 40, 'gemini-4-neon');
+  const laterPlanner = event('PLANNER_RESPONSE', 5, 1000, 100, 'gemini-4-neon');
+  const write = (name, rows) => {
+    fs.writeFileSync(path.join(logs, name), rows.map((row) => JSON.stringify(row)).join('\n'), 'utf8');
+    ledger.syncConversationById(convId, nowMs);
+  };
+  write('transcript.jsonl', [checkpoint, explicit, laterPlanner]);
+  assert.equal(ledger.getConversationSteps(convId)[0].model, 'gemini-4-neon');
+  const expectedModels = [
+    ['claude-sonnet-4-6', 'inherited'],
+    ['gemini-4-neon', 'explicit'],
+    ['gemini-4-neon', 'explicit'],
+  ];
+  const models = () => ledger.getConversationSteps(convId).map(({ model, modelSource }) => [model, modelSource]);
+  const blocker = new DatabaseSync(ledger.ledgerFile);
+  try {
+    blocker.exec('BEGIN IMMEDIATE');
+    write('transcript_full.jsonl', [oldPlanner, checkpoint]);
+    assert.deepEqual(models(), expectedModels);
+  } finally {
+    blocker.close();
+  }
+  ledger.flush();
+  assert.deepEqual(models(), expectedModels);
+  write('transcript.jsonl', [checkpoint, explicit, event('CHECKPOINT', 4, 2000, 30), laterPlanner]);
+  assert.equal(ledger.getConversationSteps(convId).find((step) => step.stepIndex === 4).model, 'claude-sonnet-4-6');
+  assert.equal(ledger.getStats().totalSteps, 4);
+
+  const ledgerFile = ledger.ledgerFile;
+  ledger.stop();
+  const previousLedger = new DatabaseSync(ledgerFile);
+  try {
+    previousLedger.exec(`
+      UPDATE ledger_meta SET value = '3' WHERE key = 'schema_version';
+      UPDATE ledger_steps SET model = 'gemini-4-neon' WHERE kind = 1 AND step_index = 2;
+    `);
+  } finally {
+    previousLedger.close();
+  }
+  ledger = createUsageLedgerStore(dataDir, { appDataDirs });
+  ledger.syncConversationById(convId, nowMs);
+  assert.equal(ledger.getConversationSteps(convId)[0].model, 'claude-sonnet-4-6');
+  assert.equal(ledger.getStats().totalSteps, 4);
+});
+
+test('weekly scan combines truncated mirrors and corrects inheritance from late zero-token model evidence', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-ledger-mirrors-'));
+  const ledger = createUsageLedgerStore(path.join(root, 'ledger'));
+  const appDataDirs = [path.join(root, 'older'), path.join(root, 'newer')];
+  const id = 'conv-ledger-mirrors';
+  const nowMs = Date.now();
+  const entry = (type, index, input, model) => ({
+    type, step_index: index, model, input_tokens: input,
+    created_at: new Date(nowMs - (10 - index) * 1000).toISOString(),
+  });
+  const oldPlanner = entry('PLANNER_RESPONSE', 1, 100, 'gemini-4-neon');
+  const modelSwitch = entry('PLANNER_RESPONSE', 2, 0, 'claude-sonnet-4-6');
+  const checkpoint = entry('CHECKPOINT', 3, 300);
+  const explicit = entry('CHECKPOINT', 4, 50, 'gemini-4-neon');
+  const write = (dir, filename, steps, ageMs) => {
+    const logs = path.join(dir, 'brain', id, '.system_generated', 'logs');
+    fs.mkdirSync(logs, { recursive: true });
+    const log = path.join(logs, filename);
+    fs.writeFileSync(log, steps.map((step) => JSON.stringify(step)).join('\n'), 'utf8');
+    fs.utimesSync(log, (nowMs - ageMs) / 1000, (nowMs - ageMs) / 1000);
+  };
+  const scan = (ledgerStore) => scanWeeklyLocalUsage({ appDataDirs, ledgerStore, nowMs, force: true });
+  try {
+    write(appDataDirs[1], 'transcript.jsonl', [oldPlanner, checkpoint, explicit], 1000);
+    assert.equal(scan(ledger).byGroup.gemini.tokens, 450);
+    write(appDataDirs[1], 'transcript.jsonl', [checkpoint, explicit], 500);
+    write(appDataDirs[0], 'transcript_full.jsonl', [oldPlanner, modelSwitch, checkpoint], 2000);
+
+    for (const result of [scan(null), scan(ledger), scan(ledger)]) {
+      assert.equal(result.byGroup.gemini.tokens, 150);
+      assert.equal(result.byGroup.gpt_claude.tokens, 300);
+      assert.equal(result.totalTurns, 3);
+    }
+    fs.rmSync(path.join(appDataDirs[0], 'brain', id), { recursive: true, force: true });
+    assert.equal(scan(ledger).byGroup.gpt_claude.tokens, 300);
+  } finally {
+    ledger.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('transcript content survives file deletion after a successful read', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-transcript-read-'));
+  const log = path.join(root, 'transcript.jsonl');
+  const body = JSON.stringify({ type: 'CHECKPOINT', created_at: new Date().toISOString(), input_tokens: 20 });
+  const read = fs.readFileSync;
+  try {
+    fs.writeFileSync(log, body, 'utf8');
+    t.mock.method(fs, 'readFileSync', (file, ...args) => {
+      const result = read(file, ...args);
+      if (file === log) fs.unlinkSync(log);
+      return result;
+    });
+    const result = readTranscriptStepsWithMeta(log);
+    assert.equal(result.ok, true);
+    assert.equal(result.stable, false);
+    assert.equal(result.sig, '');
+    assert.equal(result.steps[0].input_tokens, 20);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

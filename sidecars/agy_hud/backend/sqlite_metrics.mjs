@@ -10,107 +10,120 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { estimateTurnCostUsd, getRateTableVersion } from './weekly_usage.mjs';
+import { extractEntryModelSlug, isConcreteModelSlug, normalizeModelSlug } from './analyzer.mjs';
+import { estimateTurnCostUsd, getRateTableVersion, hasExactModelRate } from './weekly_usage.mjs';
 
 export const MIN_STREAM_DUR_SEC = 0.12;
 export const MAX_SANITY_STREAM_TPS = 3000;
 
-export function parseProto(buf) {
-  let i = 0;
+function readVarint(buf, cursor, maxBytes) {
+  let value = 0;
+  const lastByteMax = maxBytes === 5 ? 15 : 1;
+  for (let i = 0; i < maxBytes && cursor.offset < buf.length; i++) {
+    const byte = buf[cursor.offset++];
+    if (i === maxBytes - 1 && byte > lastByteMax) return null;
+    value += (byte & 0x7f) * 2 ** (7 * i);
+    if (byte < 0x80) return value;
+  }
+  return null;
+}
+
+function decodeProto(buf, expectedWires = null, recoverStepIndex = false) {
+  if (!(buf instanceof Uint8Array)) return null;
+  const cursor = { offset: 0 };
   const out = new Map();
-  if (!buf || typeof buf.length !== 'number') return out;
-  while (i < buf.length) {
-    let tag = 0;
-    let shift = 0;
-    while (i < buf.length) {
-      const b = buf[i++];
-      tag |= (b & 0x7f) << shift;
-      if (!(b & 0x80)) break;
-      shift += 7;
-    }
+  while (cursor.offset < buf.length) {
+    const tag = readVarint(buf, cursor, 5);
+    if (tag === null) return null;
     const fn = tag >>> 3;
     const wt = tag & 7;
-    if (fn <= 0 || fn > 10000) break;
+    if (fn <= 0) return null;
+    const stepIndexField = recoverStepIndex && fn === 2;
+    const expected = expectedWires?.get(fn);
+    if (expected != null && wt !== expected) return null;
     if (wt === 0) {
-      let val = 0;
-      let s = 0;
-      while (i < buf.length) {
-        const b = buf[i++];
-        val += (b & 0x7f) * Math.pow(2, s);
-        if (!(b & 0x80)) break;
-        s += 7;
-      }
+      const val = readVarint(buf, cursor, 10);
+      if (stepIndexField && val === null) return out.set(fn, null);
+      if (val === null || (expected === 0 && !Number.isSafeInteger(val))) return null;
       out.set(fn, val);
-    } else if (wt === 2) {
-      let len = 0;
-      let s = 0;
-      while (i < buf.length) {
-        const b = buf[i++];
-        len |= (b & 0x7f) << s;
-        if (!(b & 0x80)) break;
-        s += 7;
-      }
-      if (len < 0 || i + len > buf.length) break;
-      out.set(fn, buf.subarray(i, i + len));
-      i += len;
-    } else if (wt === 1) {
-      if (i + 8 > buf.length) break;
-      out.set(fn, buf.subarray(i, i + 8));
-      i += 8;
-    } else if (wt === 5) {
-      if (i + 4 > buf.length) break;
-      out.set(fn, buf.subarray(i, i + 4));
-      i += 4;
-    } else {
-      break;
+      continue;
     }
+    const len = wt === 2 ? readVarint(buf, cursor, 5) : wt === 1 ? 8 : wt === 5 ? 4 : null;
+    if (stepIndexField && (len === null || len > buf.length - cursor.offset)) return out.set(fn, null);
+    if (len === null || len > buf.length - cursor.offset) return null;
+    const end = cursor.offset + len;
+    out.set(fn, stepIndexField && wt !== 2 ? null : buf.subarray(cursor.offset, end));
+    cursor.offset = end;
   }
   return out;
 }
 
+export function parseProto(buf) {
+  return decodeProto(buf) ?? new Map();
+}
+
 export function extractMaxStepIdx(raw) {
-  if (typeof raw === 'number') return raw >= 0 ? raw : -1;
-  if (!raw || typeof raw.length !== 'number' || raw.length === 0) return -1;
-  let i = 0;
+  // -1 is a legacy missing index. null means a present index could not be decoded.
+  if (raw === undefined) return -1;
+  if (Number.isSafeInteger(raw)) return raw >= 0 && raw <= 0xffffffff ? raw : null;
+  if (!(raw instanceof Uint8Array)) return null;
+  const cursor = { offset: 0 };
   let maxVal = -1;
-  while (i < raw.length) {
-    let val = 0;
-    let s = 0;
-    while (i < raw.length) {
-      const b = raw[i++];
-      val += (b & 0x7f) * Math.pow(2, s);
-      if (!(b & 0x80)) break;
-      s += 7;
-    }
+  while (cursor.offset < raw.length) {
+    const val = readVarint(raw, cursor, 5);
+    if (val === null) return null;
     if (val > maxVal) maxVal = val;
   }
   return maxVal;
 }
 
+const USAGE_WIRES = new Map([1, 2, 3, 4, 5, 9, 10].map((field) => [field, 0]));
+const CHECKPOINT_WIRES = new Map([[1, 2], [8, 2], [9, 2], [24, 2]]);
+const GEN_METADATA_WIRES = new Map([[1, 2], [3, 2]]);
+const CHAT_WIRES = new Map([[4, 2], [9, 2], [11, 2], [12, 2]]);
+const TIME_WIRES = new Map([[1, 0], [2, 0]]);
+
+function parseUsage(fields, fieldNum) {
+  if (!fields.has(fieldNum)) return new Map();
+  return decodeProto(fields.get(fieldNum), USAGE_WIRES);
+}
+
+function protoNumber(fields, field) {
+  const val = fields.get(field);
+  return Number.isSafeInteger(val) ? val : 0;
+}
+
+function protoText(fields, field) {
+  const val = fields.get(field);
+  return val instanceof Uint8Array ? Buffer.from(val).toString('utf8').trim() : '';
+}
+
+function protoTime(fields, field) {
+  const time = decodeProto(fields.get(field), TIME_WIRES);
+  return time ? protoNumber(time, 1) + protoNumber(time, 2) / 1e9 : 0;
+}
+
 export function parseGenMetadataRow(row) {
-  const top = parseProto(row.data);
-  const chat = top.has(1) ? parseProto(top.get(1)) : new Map();
-  const usage = chat.has(4) ? parseProto(chat.get(4)) : new Map();
-  const chatStart = chat.has(9) ? parseProto(chat.get(9)) : new Map();
-  const ctxMeta = chatStart.has(10) ? parseProto(chatStart.get(10)) : new Map();
-  const ttftMap = chat.has(11) ? parseProto(chat.get(11)) : new Map();
-  const streamMap = chat.has(12) ? parseProto(chat.get(12)) : new Map();
-  const planner = top.has(3) ? parseProto(top.get(3)) : new Map();
+  const top = decodeProto(row.data, GEN_METADATA_WIRES, true) ?? new Map();
+  const chat = decodeProto(top.get(1), CHAT_WIRES) ?? new Map();
+  const usage = parseUsage(chat, 4) ?? new Map();
+  const chatStart = parseProto(chat.get(9));
+  const ctxMeta = parseProto(chatStart.get(10));
+  const planner = parseProto(top.get(3));
 
   const inTok = usage.get(2) || 0;
   const outTok = usage.get(3) || 0;
   const cacheWrite = usage.get(4) || 0;
   const cacheRead = usage.get(5) || 0;
-  const maxCtx = ctxMeta.get(4) || 0;
+  const maxCtx = protoNumber(ctxMeta, 4);
   const maxStepIdx = extractMaxStepIdx(top.get(2));
   const thinkTok = usage.get(9) || 0;
   const respTok = usage.get(10) || 0;
-  const ttft = (ttftMap.get(1) || 0) + (ttftMap.get(2) || 0) / 1e9;
-  const stream = (streamMap.get(1) || 0) + (streamMap.get(2) || 0) / 1e9;
-  const modelName =
-    (chat.has(21) ? Buffer.from(chat.get(21)).toString('utf8').trim() : '') ||
-    (chat.has(19) ? Buffer.from(chat.get(19)).toString('utf8').trim() : '') ||
-    (planner.has(28) ? Buffer.from(planner.get(28)).toString('utf8').trim() : '');
+  const ttft = protoTime(chat, 11);
+  const stream = protoTime(chat, 12);
+  const modelNames = [protoText(chat, 21), protoText(chat, 19), protoText(planner, 28)];
+  const modelName = modelNames.map(normalizeModelSlug).find(hasExactModelRate) ||
+    extractEntryModelSlug(row.data, false) || modelNames.find(Boolean) || '';
 
   return {
     idx: row.idx,
@@ -127,6 +140,50 @@ export function parseGenMetadataRow(row) {
     ttft,
     stream,
     totDur: ttft + stream,
+  };
+}
+
+export function parseCheckpointStepRow(row, modelByEnum = null, fallbackModelName = '') {
+  if (!row || !row.metadata) return null;
+  const meta = decodeProto(row.metadata, CHECKPOINT_WIRES);
+  if (!meta) return null;
+  const usage = parseUsage(meta, 9);
+  if (!usage) return null;
+
+  const modelEnum = usage.get(1) || 0;
+  const inTok = usage.get(2) || 0;
+  const outTok = usage.get(3) || 0;
+  const cacheWrite = usage.get(4) || 0;
+  const cacheRead = usage.get(5) || 0;
+  const thinkTok = usage.get(9) || 0;
+  const respTok = usage.get(10) || 0;
+  const ctx = inTok + cacheWrite + cacheRead;
+  const startSec = protoTime(meta, 1);
+  const endSec = protoTime(meta, 8);
+  const totDur = startSec > 0 && endSec > startSec ? endSec - startSec : 0;
+  if (ctx <= 0 && outTok <= 0 && totDur <= 0) return null;
+
+  const explicitModel = extractEntryModelSlug(row.metadata, true) || modelByEnum?.get(modelEnum) || '';
+
+  return {
+    idx: -1,
+    isCheckpoint: true,
+    modelEnum,
+    inTok,
+    outTok,
+    cacheWrite,
+    cacheRead,
+    ctx,
+    maxCtx: 0,
+    maxStepIdx: extractMaxStepIdx(row.idx ?? undefined),
+    modelName: explicitModel || fallbackModelName,
+    explicitModel,
+    startSec,
+    thinkTok,
+    respTok,
+    ttft: 0,
+    stream: 0,
+    totDur,
   };
 }
 
@@ -234,6 +291,7 @@ export function splitModelAndEffort(rawModel = '') {
 }
 
 function findOwnerTurnIndex(userStepIdxs, stepIdx) {
+  if (stepIdx === null) return -1;
   if (!userStepIdxs.length || stepIdx < 0) return 0;
   let lo = 0;
   let hi = userStepIdxs.length - 1;
@@ -247,23 +305,81 @@ function findOwnerTurnIndex(userStepIdxs, stepIdx) {
       hi = mid - 1;
     }
   }
-  return ans >= 0 ? ans : 0;
+  return ans;
+}
+
+function resolveSqliteItems(plannerItems, stepRows) {
+  const indexed = plannerItems.filter((item) => item.maxStepIdx != null && item.maxStepIdx >= 0)
+    .sort((a, b) => a.maxStepIdx - b.maxStepIdx);
+  let next = 0;
+  const ordered = plannerItems.map((item) =>
+    item.maxStepIdx == null || item.maxStepIdx < 0 ? item : indexed[next++],
+  );
+  const modelsByStep = new Map();
+  function rememberStepModel(stepIdx, modelName) {
+    if (hasExactModelRate(modelName) ||
+      (isConcreteModelSlug(modelName) && !hasExactModelRate(modelsByStep.get(stepIdx)))) {
+      modelsByStep.set(stepIdx, modelName);
+    }
+  }
+  for (const item of indexed) rememberStepModel(item.maxStepIdx, item.modelName);
+  const checkpoints = [];
+  for (const row of stepRows) {
+    const checkpoint = row.step_type === 23 ? parseCheckpointStepRow(row) : null;
+    if (checkpoint) checkpoints.push(checkpoint);
+    const modelName = checkpoint?.explicitModel ?? extractEntryModelSlug(row.metadata, true);
+    // Prefer steps metadata at the same index when the model evidence is equally strong.
+    if (Number.isSafeInteger(row.idx) && row.idx >= 0) rememberStepModel(row.idx, modelName);
+  }
+  const modelEvidence = [...modelsByStep].sort(([a], [b]) => a - b);
+
+  function inheritModels(items) {
+    let evidenceIdx = 0;
+    let previousModel = '';
+    return items.map((item) => {
+      let modelName = item.modelName;
+      if (item.maxStepIdx != null && item.maxStepIdx >= 0) {
+        while (modelEvidence[evidenceIdx]?.[0] <= item.maxStepIdx) {
+          previousModel = modelEvidence[evidenceIdx++][1];
+        }
+        // Reapply this step's evidence when an unindexed row appeared between its entries.
+        const stepModel = modelsByStep.get(item.maxStepIdx);
+        if (stepModel) {
+          previousModel = stepModel;
+          if (!item.isCheckpoint && !hasExactModelRate(modelName)) modelName = stepModel;
+        }
+      } else if (item.maxStepIdx === -1 && (hasExactModelRate(modelName) || isConcreteModelSlug(modelName))) {
+        previousModel = modelName;
+      }
+      modelName ||= previousModel;
+      return modelName === item.modelName ? item : { ...item, modelName };
+    });
+  }
+
+  return {
+    billablePlanners: inheritModels(ordered).filter((item) => item.ctx > 0 || item.outTok > 0),
+    checkpointItems: inheritModels(checkpoints),
+  };
 }
 
 /**
- * Group parsed gen_metadata rows into per-user-turn total summaries.
+ * Group parsed gen_metadata & CHECKPOINT rows into per-user-turn total summaries.
+ *
+ * Strategy B for compaction (`CHECKPOINT`):
+ *   - Compact-only turn (`/compact` without follow-up message): shows the compaction's
+ *     own model, cache hit %, total duration, end-to-end speed, tokens, and cost.
+ *   - Combined turn (`/compact <prompt>` or mid-turn auto-compaction): combines total
+ *     duration, tokens, cost, and cache hit % across compaction + reply, while keeping
+ *     the reply's pure stream speed so 400k-context compaction TTFT doesn't skew tok/s.
  */
 export function buildPerTurnSummaries(validItems = [], userStepIdxs = []) {
   if (!Array.isArray(validItems) || validItems.length === 0) return [];
 
   const buckets = new Map();
-  const hasStepIndices = validItems.some((it) => it.maxStepIdx >= 0);
 
   for (const item of validItems) {
-    const turnIdx =
-      hasStepIndices && userStepIdxs.length > 0 && item.maxStepIdx >= 0
-        ? findOwnerTurnIndex(userStepIdxs, item.maxStepIdx)
-        : 0;
+    const turnIdx = findOwnerTurnIndex(userStepIdxs, item.maxStepIdx);
+    if (turnIdx < 0) continue;
 
     let acc = buckets.get(turnIdx);
     if (!acc) {
@@ -274,10 +390,12 @@ export function buildPerTurnSummaries(validItems = [], userStepIdxs = []) {
         turnIndex: turnIdx,
         startStepIdx,
         endStepIdx: nextUserStepIdx,
-        minGenIdx: item.idx,
-        maxGenIdx: item.idx,
+        minGenIdx: item.isCheckpoint ? Number.POSITIVE_INFINITY : item.idx,
+        maxGenIdx: item.isCheckpoint ? -1 : item.idx,
         maxSeenStepIdx: item.maxStepIdx,
         stepCount: 0,
+        hasPlanner: false,
+        hasCheckpoint: false,
         rawModel: '',
         inTok: 0,
         cacheWrite: 0,
@@ -285,6 +403,10 @@ export function buildPerTurnSummaries(validItems = [], userStepIdxs = []) {
         outTok: 0,
         thinkTok: 0,
         respTok: 0,
+        plannerOutTok: 0,
+        plannerStreamOutTok: 0,
+        plannerStreamSec: 0,
+        plannerTotDurSec: 0,
         ttftSec: 0,
         ttftCount: 0,
         streamSec: 0,
@@ -296,10 +418,24 @@ export function buildPerTurnSummaries(validItems = [], userStepIdxs = []) {
     }
 
     acc.stepCount += 1;
-    if (item.idx < acc.minGenIdx) acc.minGenIdx = item.idx;
-    if (item.idx > acc.maxGenIdx) acc.maxGenIdx = item.idx;
+    if (item.isCheckpoint) {
+      acc.hasCheckpoint = true;
+    } else {
+      acc.hasPlanner = true;
+      if (item.idx < acc.minGenIdx) acc.minGenIdx = item.idx;
+      if (item.idx > acc.maxGenIdx) acc.maxGenIdx = item.idx;
+      const speedOutTok = item.speedOutTok ?? item.outTok;
+      acc.plannerOutTok += speedOutTok;
+      if (item.stream > 0) {
+        acc.plannerStreamOutTok += item.streamOutTok ?? speedOutTok;
+        acc.plannerStreamSec += item.stream;
+      }
+      acc.plannerTotDurSec += item.speedDurationSec ?? item.totDur;
+    }
     if (item.maxStepIdx > acc.maxSeenStepIdx) acc.maxSeenStepIdx = item.maxStepIdx;
-    if (item.modelName) acc.rawModel = item.modelName;
+    if (item.modelName && (!item.isCheckpoint || !acc.hasPlanner || !acc.rawModel)) {
+      acc.rawModel = item.modelName;
+    }
 
     acc.inTok += item.inTok;
     acc.cacheWrite += item.cacheWrite;
@@ -314,12 +450,7 @@ export function buildPerTurnSummaries(validItems = [], userStepIdxs = []) {
     acc.streamSec += item.stream;
     acc.totalDurSec += item.totDur;
 
-    const cost = estimateTurnCostUsd(
-      item.modelName || acc.rawModel,
-      item.inTok + item.cacheWrite,
-      item.cacheRead,
-      item.outTok,
-    );
+    const cost = estimateItemCost(item);
     acc.totalCostUsd += cost.costUsd;
     acc.cacheSavedUsd += cost.cacheSavedUsd;
   }
@@ -327,15 +458,19 @@ export function buildPerTurnSummaries(validItems = [], userStepIdxs = []) {
   return Array.from(buckets.values())
     .sort((a, b) => a.turnIndex - b.turnIndex)
     .map((acc) => {
+      const isCompactOnly = acc.hasCheckpoint && !acc.hasPlanner;
       const promptTokens = acc.inTok + acc.cacheWrite + acc.cacheRead;
       const totalTokens = promptTokens + acc.outTok;
       const cacheHitPct =
         promptTokens > 0 ? Math.round((acc.cacheRead / promptTokens) * 1000) / 10 : null;
-      const { displayTps, streamTps, e2eTps } = computePrimaryTps(
-        acc.outTok,
-        acc.streamSec,
-        acc.totalDurSec,
-      );
+      const { e2eTps } = isCompactOnly
+        ? computePrimaryTps(acc.outTok, 0, acc.totalDurSec)
+        : computePrimaryTps(acc.plannerOutTok, 0, acc.plannerTotDurSec);
+      const streamRate = acc.plannerStreamSec >= MIN_STREAM_DUR_SEC
+        ? acc.plannerStreamOutTok / acc.plannerStreamSec
+        : 0;
+      const streamTps = streamRate > 0 ? Math.round(streamRate * 10) / 10 : null;
+      const displayTps = streamRate > 0 && streamRate <= MAX_SANITY_STREAM_TPS ? streamTps : e2eTps;
       const { modelLabel, effort } = splitModelAndEffort(acc.rawModel);
       const avgTtftSec =
         acc.ttftCount > 0 ? Math.round((acc.ttftSec / acc.ttftCount) * 100) / 100 : null;
@@ -343,9 +478,11 @@ export function buildPerTurnSummaries(validItems = [], userStepIdxs = []) {
         turnIndex: acc.turnIndex,
         startStepIdx: acc.startStepIdx,
         endStepIdx: acc.endStepIdx,
-        minGenIdx: acc.minGenIdx,
+        minGenIdx: Number.isFinite(acc.minGenIdx) ? acc.minGenIdx : -1,
         maxGenIdx: acc.maxGenIdx,
         stepCount: acc.stepCount,
+        hasCheckpoint: acc.hasCheckpoint,
+        isCompactOnly,
         rawModel: acc.rawModel,
         modelLabel,
         effort,
@@ -365,6 +502,10 @@ export function buildPerTurnSummaries(validItems = [], userStepIdxs = []) {
         totalCostUsd: Math.round(acc.totalCostUsd * 10000) / 10000,
       };
     });
+}
+
+function estimateItemCost(item) {
+  return estimateTurnCostUsd(item.modelName, item.inTok + item.cacheWrite, item.cacheRead, item.outTok);
 }
 
 function averageRounded(items, selector, decimals = 1, requirePositive = false) {
@@ -405,18 +546,21 @@ export function summarizeTurnsMetrics(turns = []) {
   }
 
   const lastTurn = turns[turns.length - 1];
-  const avgTokPerSec = averageRounded(turns, (t) => t?.tpsExact, 1, true);
-  const avgTtftSec = averageRounded(turns, (t) => t?.avgTtftSec, 2, true);
+  // Exclude compact-only turns from session average speed & TTFT so end-to-end compaction
+  // latency does not pull down the conversation's average generation tok/s.
+  const speedTurns = turns.filter((t) => !t?.isCompactOnly);
+  const avgTokPerSec = averageRounded(speedTurns, (t) => t?.tpsExact, 1, true);
+  const avgTtftSec = averageRounded(speedTurns, (t) => t?.avgTtftSec, 2, true);
   const avgCacheHitPct = averageRounded(turns, (t) => t?.cacheHitPct, 1, false);
 
   return {
     latestTokPerSec: lastTurn?.tpsExact ?? null,
-    latestStreamTokPerSec: lastTurn?.streamTps ?? null,
+    latestStreamTokPerSec: lastTurn?.isCompactOnly ? null : lastTurn?.streamTps ?? null,
     latestE2eTokPerSec: lastTurn?.e2eTps ?? null,
     avgTokPerSec,
     lastDurationSec: lastTurn?.totalDurSec > 0 ? lastTurn.totalDurSec : null,
-    lastStreamSec: lastTurn?.streamDurSec > 0 ? lastTurn.streamDurSec : null,
-    lastTtftSec: lastTurn?.avgTtftSec ?? null,
+    lastStreamSec: !lastTurn?.isCompactOnly && lastTurn?.streamDurSec > 0 ? lastTurn.streamDurSec : null,
+    lastTtftSec: lastTurn?.isCompactOnly ? null : lastTurn?.avgTtftSec ?? null,
     avgTtftSec,
     lastTurnCacheHitPct:
       lastTurn?.cacheHitPct != null && Number.isFinite(Number(lastTurn.cacheHitPct))
@@ -428,6 +572,29 @@ export function summarizeTurnsMetrics(turns = []) {
 
 // Backward-compatible alias
 export const summarizeTurnsSpeed = summarizeTurnsMetrics;
+
+export function summarizeSessionMetrics(items, userStepIdxs) {
+  const turns = buildPerTurnSummaries(items, userStepIdxs);
+  const lastTurn = turns.at(-1);
+  let sessionTotalTokens = 0;
+  let sessionTotalCostUsd = 0;
+  // Unassigned usage (for example a CHECKPOINT before the first USER_INPUT)
+  // still contributes to the session and uses its own model attribution.
+  for (const item of items) {
+    sessionTotalTokens += item.inTok + item.cacheWrite + item.cacheRead + item.outTok;
+    sessionTotalCostUsd += estimateItemCost(item).costUsd;
+  }
+  return {
+    ...summarizeTurnsMetrics(turns),
+    turns,
+    lastOutputTokens: lastTurn?.outputTokens ?? 0,
+    lastTurnTokens: lastTurn?.totalTokens ?? 0,
+    lastTurnCostUsd: lastTurn?.totalCostUsd ?? 0,
+    sessionTotalTokens,
+    sessionTotalCostUsd: Math.round(sessionTotalCostUsd * 10000) / 10000,
+    upstreamModelId: lastTurn?.rawModel ?? '',
+  };
+}
 
 const dbMetricsCache = new Map();
 const MAX_CACHE_ENTRIES = 24;
@@ -442,6 +609,21 @@ function getDbFileSignature(dbPath) {
   } catch {
     return null;
   }
+}
+
+function checkpointToTranscriptStep(item) {
+  const createdAt = new Date(item.startSec * 1000);
+  return {
+    type: 'CHECKPOINT',
+    step_index: item.maxStepIdx,
+    ...(item.startSec > 0 && Number.isFinite(createdAt.getTime()) && { created_at: createdAt.toISOString() }),
+    ...(item.explicitModel ? { model: item.explicitModel } : { inferred_model: item.modelName }),
+    ...(item.inTok > 0 && { input_tokens: item.inTok }),
+    ...(item.cacheWrite > 0 && { cache_write_tokens: item.cacheWrite }),
+    ...(item.cacheRead > 0 && { cache_read_tokens: item.cacheRead }),
+    ...(item.outTok > 0 && { output_tokens: item.outTok }),
+    ...(item.totDur > 0 && { duration_sec: item.totDur }),
+  };
 }
 
 /**
@@ -468,77 +650,36 @@ export function readConversationSqliteMetrics(appData, convId) {
         .all()
         .map((r) => r.name),
     );
-    if (!tables.has('gen_metadata')) {
-      return null;
-    }
-
-    const rows = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx ASC').all();
-    const userStepIdxs = tables.has('steps')
+    const rows = tables.has('gen_metadata')
+      ? db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx ASC').all()
+      : [];
+    const hasStepsTable = tables.has('steps');
+    const userStepIdxs = hasStepsTable
       ? db
           .prepare('SELECT idx FROM steps WHERE step_type = 14 ORDER BY idx ASC')
           .all()
           .map((r) => r.idx)
+          .filter((idx) => Number.isSafeInteger(idx) && idx >= 0)
       : [];
 
-    const validItems = [];
-    let sumOut = 0;
-    let sumStream = 0;
-    let sumTotDur = 0;
-    let sumTtft = 0;
-    let ttftCount = 0;
-    let latestModelName = '';
-
-    for (let i = 0; i < rows.length; i++) {
-      const p = parseGenMetadataRow(rows[i]);
-      if (p.modelName) latestModelName = p.modelName;
-      if (p.ctx > 0 || p.outTok > 0) {
-        validItems.push(p);
-        sumOut += p.outTok;
-        sumStream += p.stream;
-        sumTotDur += p.totDur;
-        if (p.ttft > 0) {
-          sumTtft += p.ttft;
-          ttftCount += 1;
-        }
-      }
-    }
-
-    if (validItems.length === 0) {
-      return null;
-    }
-
-    const last = validItems[validItems.length - 1];
-    const fallbackLastRate = computePrimaryTps(last.outTok, last.stream, last.totDur);
-    const fallbackAvgRate = computePrimaryTps(sumOut, sumStream, sumTotDur);
-    const fallbackAvgTtftSec = ttftCount > 0 ? Math.round((sumTtft / ttftCount) * 100) / 100 : null;
-    const turns = buildPerTurnSummaries(validItems, userStepIdxs);
-    const turnSpeed = summarizeTurnsMetrics(turns);
-    const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
-    const sessionTotalTokens = turns.reduce((sum, t) => sum + Number(t.totalTokens || 0), 0);
-    const sessionTotalCostUsd = Math.round(
-      turns.reduce((sum, t) => sum + Number(t.totalCostUsd || 0), 0) * 10000,
-    ) / 10000;
-
+    const stepRows = hasStepsTable
+      ? db.prepare('SELECT idx, step_type, metadata FROM steps WHERE idx IS NOT NULL AND metadata IS NOT NULL ORDER BY idx ASC').all()
+      : [];
+    const { billablePlanners, checkpointItems } = resolveSqliteItems(
+      rows.map(parseGenMetadataRow), stepRows,
+    );
+    const allTurnItems = [...billablePlanners, ...checkpointItems];
+    if (allTurnItems.length === 0) return null;
     const result = {
       source: 'sqlite',
-      latestTokPerSec: turnSpeed.latestTokPerSec ?? fallbackLastRate.displayTps,
-      latestStreamTokPerSec: turnSpeed.latestStreamTokPerSec ?? fallbackLastRate.streamTps,
-      latestE2eTokPerSec: turnSpeed.latestE2eTokPerSec ?? fallbackLastRate.e2eTps,
-      avgTokPerSec: turnSpeed.avgTokPerSec ?? fallbackAvgRate.displayTps,
-      lastDurationSec: turnSpeed.lastDurationSec ?? (last.totDur > 0 ? Math.round(last.totDur * 10) / 10 : null),
-      lastStreamSec: turnSpeed.lastStreamSec ?? (last.stream > 0 ? Math.round(last.stream * 10) / 10 : null),
-      lastTtftSec: turnSpeed.lastTtftSec ?? (last.ttft > 0 ? Math.round(last.ttft * 100) / 100 : null),
-      avgTtftSec: turnSpeed.avgTtftSec ?? fallbackAvgTtftSec,
-      lastTurnCacheHitPct: turnSpeed.lastTurnCacheHitPct,
-      avgCacheHitPct: turnSpeed.avgCacheHitPct,
-      lastOutputTokens: last.outTok,
-      lastTurnTokens: lastTurn ? lastTurn.totalTokens : last.ctx + last.outTok,
-      lastTurnCostUsd: lastTurn ? lastTurn.totalCostUsd : 0,
-      sessionTotalTokens,
-      sessionTotalCostUsd,
-      upstreamModelId: last.modelName || latestModelName || '',
-      sampleCount: validItems.length,
-      turns,
+      ...summarizeSessionMetrics(allTurnItems, userStepIdxs),
+      sampleCount: allTurnItems.length,
+      ...(billablePlanners.length === 0 && {
+        transcriptSupplement: [
+          ...userStepIdxs.map((step_index) => ({ type: 'USER_INPUT', step_index })),
+          ...checkpointItems.map(checkpointToTranscriptStep),
+        ].sort((a, b) => a.step_index - b.step_index),
+      }),
     };
 
     dbMetricsCache.set(dbPath, { sig, result });

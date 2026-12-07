@@ -1,6 +1,8 @@
 (function () {
   let state = null;
   let dragCtx = null;
+  let applyPending = false;
+  let applyRequest = null;
 
   const $ = (id) => document.getElementById(id);
 
@@ -65,11 +67,33 @@
       opts.body = JSON.stringify(body);
     }
     const res = await fetch(path, opts);
-    return res.json();
+    const payload = await res.json();
+    if (!res.ok) throw new Error(payload?.error || `HTTP ${res.status}`);
+    return payload;
+  }
+
+  function candidateKey(updateStatus) {
+    const candidate = updateStatus?.availableUpdate;
+    return candidate ? JSON.stringify([
+      updateStatus.candidateGeneration, candidate.repoSlug, candidate.latestVersion, candidate.downloadUrl,
+    ]) : null;
+  }
+
+  function acceptState(next) {
+    const revision = next?.updateStatus?.revision;
+    if (!Number.isFinite(revision)) return false;
+    if (revision < state?.updateStatus?.revision) {
+      next = { ...next, currentVersion: state.currentVersion, updateStatus: state.updateStatus };
+    }
+    state = next;
+    if (applyRequest && applyRequest.candidateKey !== candidateKey(state.updateStatus)) {
+      applyRequest = null;
+    }
+    return true;
   }
 
   async function savePatch(patch) {
-    state = await api('POST', '/api/config', patch);
+    acceptState(await api('POST', '/api/config', patch));
     render();
   }
 
@@ -440,25 +464,30 @@
 
     const btnApply = $('btnApplyUpdate');
     const uText = $('updateStatusText');
-    if (updateStatus?.applying) {
-      btnApply.hidden = false;
-      btnApply.disabled = true;
+    const lastCheck = updateStatus?.lastCheck;
+    const availableUpdate = updateStatus?.availableUpdate;
+    const applying = applyPending || updateStatus?.applying;
+    const applyError = availableUpdate && (updateStatus.applyError || applyRequest?.error);
+    const updateError = applyError || lastCheck?.error;
+    uText.classList.toggle('is-error', Boolean(!applying && updateError));
+    btnApply.textContent = applyError && !applying ? '重试更新' : '立即更新';
+    btnApply.hidden = !applying && !availableUpdate;
+    btnApply.disabled = Boolean(applying);
+    if (applying) {
       uText.textContent = '更新中…';
+    } else if (updateError) {
+      uText.textContent = !applyError && lastCheck?.retrying
+        ? `${updateError} · 重试中`
+        : updateError;
+    } else if (availableUpdate) {
+      uText.textContent = `有新版 v${availableUpdate.latestVersion}`;
     } else if (updateStatus?.appliedVersion) {
-      btnApply.hidden = true;
       uText.textContent = `已更新 v${updateStatus.appliedVersion}`;
-    } else if (updateStatus?.hasUpdate) {
-      btnApply.hidden = false;
-      btnApply.disabled = false;
-      uText.textContent = `有新版 v${updateStatus.latestVersion}`;
-    } else if (updateStatus?.error) {
-      btnApply.hidden = true;
-      uText.textContent = updateStatus.error;
-    } else if (updateStatus?.ok) {
-      btnApply.hidden = true;
+    } else if (lastCheck?.hasUpdate) {
+      uText.textContent = `有新版 v${lastCheck.latestVersion}`;
+    } else if (lastCheck?.ok) {
       uText.textContent = '已是最新';
     } else {
-      btnApply.hidden = true;
       uText.textContent = '';
     }
 
@@ -472,8 +501,8 @@
   }
 
   async function refresh() {
-    state = await api('GET', '/api/state');
-    render();
+    const next = await api('GET', '/api/state').catch(() => null);
+    if (acceptState(next)) render();
   }
 
   $('selectCtxFormat').addEventListener('change', (e) => savePatch({ contextDisplayFormat: e.target.value }));
@@ -482,7 +511,7 @@
     savePatch({ windowCapMode: val });
   });
   $('btnReset').addEventListener('click', async () => {
-    state = await api('POST', '/api/config/reset', {});
+    acceptState(await api('POST', '/api/config/reset', {}));
     render();
   });
 
@@ -523,7 +552,7 @@
   $('btnGenerateLauncher').addEventListener('click', async () => {
     const res = await api('POST', '/api/launcher/generate', {});
     if (res?.state) {
-      state = res.state;
+      acceptState(res.state);
       render();
     }
   });
@@ -534,16 +563,30 @@
     savePatch({ autoApplyUpdate: e.target.checked });
   });
   $('btnCheckUpdate').addEventListener('click', async () => {
+    $('updateStatusText').classList.remove('is-error');
     $('updateStatusText').textContent = '检查中…';
-    state = await api('POST', '/api/update/check', {});
+    const next = await api('POST', '/api/update/check', {}).catch(() => null);
+    if (next?.updateStatus) acceptState(next);
     render();
   });
   $('btnApplyUpdate').addEventListener('click', async () => {
+    applyPending = true;
+    const request = { candidateKey: candidateKey(state?.updateStatus), error: '' };
+    applyRequest = request;
     $('btnApplyUpdate').disabled = true;
+    $('updateStatusText').classList.remove('is-error');
     $('updateStatusText').textContent = '更新中…';
-    const res = await api('POST', '/api/update/apply', {});
-    if (res?.state) state = res.state;
-    render();
+    try {
+      const gen = state?.updateStatus?.candidateGeneration;
+      const res = await api('POST', '/api/update/apply', typeof gen === 'number' ? { candidateGeneration: gen } : {});
+      if (res?.state) acceptState(res.state);
+      if (!res?.ok && !res?.stale) request.error = res?.error || '';
+    } catch (err) {
+      request.error = err?.message || '无法连接到更新服务';
+    } finally {
+      applyPending = false;
+      render();
+    }
   });
 
   refresh();

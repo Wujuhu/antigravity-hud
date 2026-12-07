@@ -51,7 +51,8 @@ export async function writeLauncherSyncState(dataDir, state = {}) {
  * user-customized non-9229 port) and regenerate the platform's HUD launcher.
  */
 export async function syncInstalledLauncher({
-  dataDir = resolveDataDir(),
+  configStore,
+  dataDir = configStore?.dataDir ?? resolveDataDir(),
   pluginDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..'),
   platform = process.platform,
   desktopDir,
@@ -60,16 +61,11 @@ export async function syncInstalledLauncher({
   skipWscript = false,
   skipDesktopShortcut,
 } = {}) {
-  const store = createConfigStore(dataDir);
-  const currentCfg = store.get();
-  const effectivePort =
-    currentCfg.cdpPort === LEGACY_DEFAULT_CDP_PORT
-      ? DEFAULT_CDP_PORT
-      : normalizeCdpPort(currentCfg.cdpPort, DEFAULT_CDP_PORT);
-
-  if (effectivePort !== currentCfg.cdpPort) {
-    await store.save({ cdpPort: effectivePort });
-  }
+  const store = configStore ?? createConfigStore(dataDir);
+  const config = await store.save((current) =>
+    current.cdpPort === LEGACY_DEFAULT_CDP_PORT ? { cdpPort: DEFAULT_CDP_PORT } : null,
+  );
+  const effectivePort = config.cdpPort;
 
   let launcher = null;
   let launcherPath = '';
@@ -121,7 +117,8 @@ export async function syncInstalledLauncher({
  * Covers users upgrading from older versions whose updater did not yet sync launchers.
  */
 export async function ensureLauncherSyncedToCurrentVersion({
-  dataDir = resolveDataDir(),
+  configStore,
+  dataDir = configStore?.dataDir ?? resolveDataDir(),
   pluginDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..'),
   currentVersion = '',
   platform = process.platform,
@@ -136,6 +133,7 @@ export async function ensureLauncherSyncedToCurrentVersion({
     return { skipped: true, version, prev };
   }
   const res = await syncInstalledLauncher({
+    configStore,
     dataDir,
     pluginDir,
     platform,

@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { ensureLauncherSyncedToCurrentVersion } from '../sidecars/agy_hud/backend/sync_launcher.mjs';
 
 import {
   DEFAULT_CDP_PORT,
@@ -94,4 +96,61 @@ test('createConfigStore persists custom ordering atomically and supports reset',
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('overlapping config saves and reset publish only after ordered disk writes', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-cfg-order-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const store = createConfigStore(tmpDir);
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const writeFile = fsp.writeFile;
+  t.mock.method(fsp, 'writeFile', async (...args) => {
+    started.resolve();
+    await release.promise;
+    return writeFile(...args);
+  }, { times: 1 });
+
+  const firstSave = store.save({ cdpPort: 9333 });
+  await started.promise;
+  const reset = store.reset();
+  const lastSave = store.save({ hoverDelayMs: 250 });
+  const visiblePortDuringWrite = store.get().cdpPort;
+  release.resolve();
+
+  const [first, defaults, last] = await Promise.all([firstSave, reset, lastSave]);
+  assert.equal(first.cdpPort, 9333);
+  assert.equal(defaults.cdpPort, DEFAULT_CDP_PORT);
+  assert.equal(visiblePortDuringWrite, DEFAULT_CDP_PORT);
+  assert.equal(last.hoverDelayMs, 250);
+  assert.deepEqual(store.get(), last);
+  assert.deepEqual(createConfigStore(tmpDir).get(), last);
+});
+
+test('launcher migration uses the queued config after a concurrent reset and save', async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-launcher-queue-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const store = createConfigStore(dataDir);
+  await store.save({ cdpPort: 9229, hoverDelayMs: 420 });
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const writeFile = fsp.writeFile;
+  t.mock.method(fsp, 'writeFile', async (...args) => {
+    started.resolve();
+    await release.promise;
+    return writeFile(...args);
+  }, { times: 1 });
+
+  const reset = store.reset();
+  await started.promise;
+  const save = store.save({ cdpPort: 9333 });
+  const sync = ensureLauncherSyncedToCurrentVersion({
+    dataDir, configStore: store, platform: 'linux', currentVersion: '1.2.3',
+  });
+  release.resolve();
+  const [defaults, saved, launcher] = await Promise.all([reset, save, sync]);
+  assert.equal(defaults.cdpPort, DEFAULT_CDP_PORT);
+  assert.equal(launcher.port, 9333);
+  assert.equal(saved.hoverDelayMs, defaults.hoverDelayMs);
+  assert.deepEqual(createConfigStore(dataDir).get(), saved);
 });

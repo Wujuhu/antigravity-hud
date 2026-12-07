@@ -178,9 +178,15 @@ export function resolveDataDir(env = process.env) {
 
 export async function atomicWriteText(filePath, content) {
   await fsp.mkdir(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await fsp.writeFile(tmp, content, 'utf8');
-  await fsp.rename(tmp, filePath);
+  const rand = Math.random().toString(36).slice(2, 8);
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${rand}.tmp`;
+  try {
+    await fsp.writeFile(tmp, content, 'utf8');
+    await fsp.rename(tmp, filePath);
+  } catch (err) {
+    await fsp.unlink(tmp).catch(() => {});
+    throw err;
+  }
 }
 
 export async function atomicWriteJson(filePath, data) {
@@ -190,6 +196,7 @@ export async function atomicWriteJson(filePath, data) {
 export function createConfigStore(dataDir = resolveDataDir()) {
   const configFile = path.join(dataDir, 'config.json');
   let memoryCache = null;
+  let writeQueue = Promise.resolve();
 
   function loadSync() {
     if (memoryCache) return memoryCache;
@@ -206,20 +213,29 @@ export function createConfigStore(dataDir = resolveDataDir()) {
     return memoryCache;
   }
 
-  async function save(patchOrFull) {
-    const current = loadSync();
-    const merged = { ...current, ...(patchOrFull && typeof patchOrFull === 'object' ? patchOrFull : {}) };
-    const normalized = normalizeConfig(merged);
-    memoryCache = normalized;
-    await atomicWriteJson(configFile, normalized);
-    return normalized;
+  function enqueueWrite(buildConfig) {
+    const write = writeQueue.then(async () => {
+      const next = buildConfig();
+      if (next === memoryCache) return next;
+      await atomicWriteJson(configFile, next);
+      memoryCache = next;
+      return next;
+    });
+    writeQueue = write.catch(() => {});
+    return write;
   }
 
-  async function reset() {
-    const fresh = createDefaultConfig();
-    memoryCache = fresh;
-    await atomicWriteJson(configFile, fresh);
-    return fresh;
+  function save(patchOrFull) {
+    const patch = patchOrFull && typeof patchOrFull === 'object' ? { ...patchOrFull } : {};
+    return enqueueWrite(() => {
+      const current = loadSync();
+      const updates = typeof patchOrFull === 'function' ? patchOrFull(current) : patch;
+      return updates ? normalizeConfig({ ...current, ...updates }) : current;
+    });
+  }
+
+  function reset() {
+    return enqueueWrite(createDefaultConfig);
   }
 
   function reload() {

@@ -7,6 +7,9 @@
  */
 
 import fs from 'node:fs';
+import { orderTranscriptSteps, parseTranscriptSteps, transcriptStepIndex } from './analyzer.mjs';
+import { MIN_STREAM_DUR_SEC, summarizeSessionMetrics, summarizeTurnsMetrics } from './sqlite_metrics.mjs';
+import { getRateTableVersion } from './weekly_usage.mjs';
 
 const MIN_DURATION_SEC = 0.25;
 const MAX_REASONABLE_DURATION_SEC = 600;
@@ -18,145 +21,105 @@ function parseTimestampMs(raw) {
   return Number.isFinite(ms) ? ms : Number.NaN;
 }
 
+function positiveNumber(raw) {
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function resolveDurationSec(step, nextStep) {
+  const explicit = positiveNumber(step.duration_sec) || positiveNumber(step.latency_sec);
+  if (explicit > 0) return explicit;
+  const startMs = parseTimestampMs(step.created_at);
+  const completedMs = parseTimestampMs(step.completed_at);
+  const completedSec = (completedMs - startMs) / 1000;
+  if (completedSec > 0) return completedSec;
+  const nextSec = (parseTimestampMs(nextStep?.created_at) - startMs) / 1000;
+  return nextSec > 0 && nextSec <= MAX_REASONABLE_DURATION_SEC ? nextSec : 0;
+}
+
 /**
  * Compute live current-turn composite speed & cache hit rate and across-turn
  * session averages directly from parsed JSONL transcript steps (aligned with
  * SQLite per-turn semantics when the conversation DB is unavailable).
  */
 export function computeSpeedMetricsFromSteps(steps = []) {
-  if (!Array.isArray(steps) || steps.length === 0) {
-    return {
-      latestTokPerSec: null,
-      avgTokPerSec: null,
-      lastDurationSec: null,
-      lastOutputTokens: 0,
-      lastTurnCacheHitPct: null,
-      avgCacheHitPct: null,
-      upstreamModelId: '',
-      sampleCount: 0,
-    };
-  }
-
-  const hasUserBoundaries = steps.some((s) => s && s.type === 'USER_INPUT');
-  const turns = [];
-  let currentTurn = null;
-  let lastOutputTokens = 0;
-  let upstreamModelId = '';
+  steps = orderTranscriptSteps(Array.isArray(steps) ? steps.filter(Boolean) : []);
+  // Keep positions comparable when any step has no trajectory index.
+  const recordPositions = steps.some((step) => transcriptStepIndex(step) < 0);
+  const items = [];
+  const userStepIdxs = [];
+  let priorModel = '';
   let sampleCount = 0;
-
-  const startNewTurn = () => {
-    const t = {
-      validOutTok: 0,
-      validDurationSec: 0,
-      promptTok: 0,
-      cacheReadTok: 0,
-      hasData: false,
-    };
-    turns.push(t);
-    return t;
-  };
 
   for (let i = 0; i < steps.length; i++) {
     const step = steps[i];
-    if (!step) continue;
+    const maxStepIdx = recordPositions ? i : transcriptStepIndex(step);
 
     if (step.type === 'USER_INPUT') {
-      currentTurn = startNewTurn();
+      userStepIdxs.push(maxStepIdx);
       continue;
     }
 
-    if (step.type !== 'PLANNER_RESPONSE') continue;
+    if (step.type !== 'PLANNER_RESPONSE' && step.type !== 'CHECKPOINT') continue;
+    const isCheckpoint = step.type === 'CHECKPOINT';
+    const explicitModel = typeof step.model === 'string' ? step.model.trim() : '';
+    if (explicitModel) priorModel = explicitModel;
 
-    if (!hasUserBoundaries || !currentTurn) {
-      currentTurn = startNewTurn();
-    }
+    const inTok = positiveNumber(step.input_tokens);
+    const cacheWrite = positiveNumber(step.cache_write_tokens);
+    const cacheRead = positiveNumber(step.cache_read_tokens);
+    const outTok = positiveNumber(step.output_tokens);
+    const ttft = isCheckpoint ? 0 : positiveNumber(step.ttft_sec);
+    const streamSec = isCheckpoint ? 0 : positiveNumber(step.stream_sec);
+    const totDur = resolveDurationSec(step, steps[i + 1]) || (ttft + streamSec);
+    if (!(inTok + cacheWrite + cacheRead + outTok > 0 || (isCheckpoint && totDur > 0))) continue;
 
-    if (typeof step.model === 'string' && step.model.trim()) {
-      upstreamModelId = step.model.trim();
-    }
-
-    const inTok = Math.max(0, Number(step.input_tokens || 0));
-    const cacheReadTok = Math.max(0, Number(step.cache_read_tokens || 0));
-    const outTok = Math.max(0, Number(step.output_tokens || 0));
-    if (outTok > 0) {
-      lastOutputTokens = outTok;
-    }
-    if (inTok + cacheReadTok > 0) {
-      currentTurn.promptTok += inTok + cacheReadTok;
-      currentTurn.cacheReadTok += cacheReadTok;
-      currentTurn.hasData = true;
-    }
-
-    // Prefer explicit duration if recorded; otherwise measure against the next logged step
-    let durationSec = Number(step.duration_sec || step.latency_sec || 0);
-    if (!(durationSec > 0)) {
-      const startMs = parseTimestampMs(step.created_at);
-      let endMs = Number.NaN;
-      if (step.completed_at) {
-        endMs = parseTimestampMs(step.completed_at);
-      } else if (i + 1 < steps.length) {
-        endMs = parseTimestampMs(steps[i + 1]?.created_at);
+    const validE2e = !isCheckpoint && outTok >= 8 && totDur >= MIN_DURATION_SEC &&
+      totDur <= MAX_REASONABLE_DURATION_SEC && outTok / totDur <= MAX_REASONABLE_TOK_PER_SEC;
+    const validStream = outTok > 0 && streamSec >= MIN_STREAM_DUR_SEC;
+    if (validE2e || validStream) sampleCount += 1;
+    items.push({
+      idx: -1,
+      maxStepIdx,
+      isCheckpoint,
+      modelName: explicitModel || step.inferred_model || priorModel,
+      inTok,
+      cacheWrite,
+      cacheRead,
+      outTok,
+      thinkTok: 0,
+      respTok: outTok,
+      ttft,
+      stream: validStream ? streamSec : 0,
+      totDur,
+      speedOutTok: validE2e ? outTok : 0,
+      streamOutTok: outTok,
+      speedDurationSec: validE2e ? totDur : 0,
+    });
+  }
+  if (!items.length) {
+    return { ...summarizeTurnsMetrics(), lastOutputTokens: 0, upstreamModelId: '', sampleCount: 0 };
+  }
+  // Older transcripts without USER_INPUT boundaries expose each call as a turn.
+  const boundaries = userStepIdxs.length ? userStepIdxs : items.map((item) => item.maxStepIdx);
+  const summary = summarizeSessionMetrics(items, boundaries);
+  if (recordPositions) {
+    // HUD lookups use real step indexes. Derive their ranges after positional grouping.
+    for (const turn of summary.turns) {
+      const lastPosition = turn.endStepIdx < 0 ? steps.length - 1 : turn.endStepIdx;
+      let firstIdx = Infinity;
+      let lastIdx = -1;
+      for (let i = turn.startStepIdx; i <= lastPosition; i++) {
+        const idx = transcriptStepIndex(steps[i]);
+        if (idx < 0) continue;
+        firstIdx = Math.min(firstIdx, idx);
+        lastIdx = Math.max(lastIdx, idx);
       }
-      if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
-        durationSec = (endMs - startMs) / 1000;
-      }
-    }
-
-    if (
-      outTok >= 8 &&
-      Number.isFinite(durationSec) &&
-      durationSec >= MIN_DURATION_SEC &&
-      durationSec <= MAX_REASONABLE_DURATION_SEC
-    ) {
-      const rate = outTok / durationSec;
-      if (Number.isFinite(rate) && rate > 0 && rate <= MAX_REASONABLE_TOK_PER_SEC) {
-        currentTurn.validOutTok += outTok;
-        currentTurn.validDurationSec += durationSec;
-        currentTurn.hasData = true;
-        sampleCount += 1;
-      }
+      turn.startStepIdx = Number.isFinite(firstIdx) ? firstIdx : -1;
+      turn.endStepIdx = lastIdx;
     }
   }
-
-  const activeTurns = turns
-    .filter((t) => t.hasData)
-    .map((t) => {
-      const tps =
-        t.validDurationSec > 0
-          ? Math.round((t.validOutTok / t.validDurationSec) * 10) / 10
-          : null;
-      const cacheHitPct =
-        t.promptTok > 0 ? Math.round((t.cacheReadTok / t.promptTok) * 1000) / 10 : null;
-      return {
-        tps,
-        durationSec: t.validDurationSec > 0 ? Math.round(t.validDurationSec * 10) / 10 : null,
-        cacheHitPct,
-      };
-    });
-
-  const lastTurn = activeTurns.length > 0 ? activeTurns[activeTurns.length - 1] : null;
-  const validTps = activeTurns.filter((t) => t.tps != null && t.tps > 0);
-  const avgTokPerSec =
-    validTps.length > 0
-      ? Math.round((validTps.reduce((s, t) => s + t.tps, 0) / validTps.length) * 10) / 10
-      : null;
-
-  const validCache = activeTurns.filter((t) => t.cacheHitPct != null);
-  const avgCacheHitPct =
-    validCache.length > 0
-      ? Math.round((validCache.reduce((s, t) => s + t.cacheHitPct, 0) / validCache.length) * 10) / 10
-      : null;
-
-  return {
-    latestTokPerSec: lastTurn?.tps ?? null,
-    avgTokPerSec,
-    lastDurationSec: lastTurn?.durationSec ?? null,
-    lastOutputTokens,
-    lastTurnCacheHitPct: lastTurn?.cacheHitPct ?? null,
-    avgCacheHitPct,
-    upstreamModelId,
-    sampleCount,
-  };
+  return { ...summary, sampleCount };
 }
 
 const fileCache = new Map();
@@ -171,25 +134,14 @@ export function computeSpeedMetricsFromFile(transcriptPath) {
 
   try {
     const stat = fs.statSync(transcriptPath);
-    const sig = `${stat.mtimeMs}:${stat.size}`;
+    const sig = `${stat.mtimeMs}:${stat.size}|r:${getRateTableVersion()}`;
     const cached = fileCache.get(transcriptPath);
     if (cached && cached.sig === sig) {
       return cached.metrics;
     }
 
     const raw = fs.readFileSync(transcriptPath, 'utf8');
-    const steps = [];
-    for (const line of raw.split('\n')) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        steps.push(JSON.parse(trimmed));
-      } catch {
-        // Ignore partial trailing line while Antigravity is mid-write
-      }
-    }
-
-    const metrics = computeSpeedMetricsFromSteps(steps);
+    const metrics = computeSpeedMetricsFromSteps(parseTranscriptSteps(raw));
     fileCache.set(transcriptPath, { sig, metrics });
     if (fileCache.size > 32) {
       const firstKey = fileCache.keys().next().value;

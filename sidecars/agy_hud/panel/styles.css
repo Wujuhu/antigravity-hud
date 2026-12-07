@@ -182,6 +182,22 @@ body {
   min-width: 0;
 }
 
+.update-head {
+  flex-wrap: wrap;
+}
+
+.update-status {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.update-status.is-error {
+  order: 1;
+  flex-basis: 100%;
+  color: var(--err);
+}
+
 .cdp-subnote {
   font-size: 11px;
   color: var(--muted);

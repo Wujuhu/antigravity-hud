@@ -145,6 +145,16 @@ export function normalizeModelRateKey(rawModel = '') {
   return slug;
 }
 
+export function hasExactModelRate(rawModel) {
+  const slug = normalizeModelRateKey(rawModel);
+  if (!slug) return false;
+  if (Object.hasOwn(runtimeRateOverrides, slug) || Object.hasOwn(RATE_TABLE, slug)) return true;
+  return (
+    runtimeRateEntriesSorted.some(([key]) => matchesRateKeyBoundary(slug, key)) ||
+    builtinRateEntriesSorted.some(([key]) => matchesRateKeyBoundary(slug, key))
+  );
+}
+
 function matchesRateKeyBoundary(slug, key) {
   if (slug === key) return true;
   if (slug.startsWith(`${key}-`) || slug.startsWith(`${key}.`)) return true;
@@ -226,6 +236,9 @@ export function estimateTurnCostUsd(modelId, uncachedInput = 0, cacheRead = 0, o
   };
 }
 
+const BILLABLE_STEP_TYPES = new Set(['PLANNER_RESPONSE', 'CHECKPOINT']);
+export const SAFE_CONV_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
+
 /**
  * Aggregate transcript steps using either a uniform cutoffMs or per-group cutoff timestamps.
  * `groupCutoffs` maps quota group key -> cycleStartMs (for cycle-aligned delta counting).
@@ -246,8 +259,13 @@ export function aggregateWeeklySteps(steps = [], defaultCutoffMs = 0, groupCutof
   let totalTurns = 0;
 
   for (const step of steps) {
-    if (!step || step.type !== 'PLANNER_RESPONSE') continue;
-    const ts = step.created_at ? Date.parse(step.created_at) : Number.NaN;
+    if (!step || !BILLABLE_STEP_TYPES.has(step.type)) continue;
+    const ts =
+      Number.isFinite(Number(step.tsMs)) && Number(step.tsMs) > 0
+        ? Number(step.tsMs)
+        : step.created_at
+          ? Date.parse(step.created_at)
+          : Number.NaN;
 
     const inTok = Math.max(0, Number(step.input_tokens || 0));
     const crTok = Math.max(0, Number(step.cache_read_tokens || 0));
@@ -262,7 +280,7 @@ export function aggregateWeeklySteps(steps = [], defaultCutoffMs = 0, groupCutof
         ? Number(groupCutoffs[grpKey])
         : defaultCutoffMs;
 
-    if (effectiveCutoff > 0 && Number.isFinite(ts) && ts < effectiveCutoff) continue;
+    if (effectiveCutoff > 0 && (!Number.isFinite(ts) || ts <= 0 || ts < effectiveCutoff)) continue;
 
     const { costUsd, cacheSavedUsd } = estimateTurnCostUsd(modelId, inTok, crTok, outTok);
 
@@ -306,43 +324,312 @@ let cachedWeeklySnapshot = null;
 let cachedWeeklySig = '';
 let cachedWeeklyAtMs = 0;
 
-function readTranscriptStepsCached(filePath) {
-  try {
-    const stat = fs.statSync(filePath);
-    const sig = `${stat.mtimeMs}:${stat.size}`;
-    const hit = fileStepsCache.get(filePath);
-    if (hit && hit.sig === sig) return hit.steps;
+export function normalizeConversationId(convId) {
+  const s = typeof convId === 'string' ? convId.trim() : '';
+  if (!SAFE_CONV_ID_RE.test(s)) return '';
+  return s.toLowerCase();
+}
 
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const steps = [];
-    for (const line of raw.split('\n')) {
-      const trimmed = line.trim();
-      if (!trimmed || !trimmed.includes('PLANNER_RESPONSE')) continue;
-      try {
-        const parsed = JSON.parse(trimmed);
-        if (parsed && parsed.type === 'PLANNER_RESPONSE') {
-          steps.push({
-            type: 'PLANNER_RESPONSE',
-            model: parsed.model || '',
-            input_tokens: parsed.input_tokens || 0,
-            cache_read_tokens: parsed.cache_read_tokens || 0,
-            output_tokens: parsed.output_tokens || 0,
-            created_at: parsed.created_at || '',
-          });
-        }
-      } catch {
-        // Ignore partial line while file is being appended
+export function isValidConversationId(convId) {
+  return normalizeConversationId(convId) !== '';
+}
+
+function addTranscriptSources(previous, logDir, convId) {
+  const files = [];
+  for (const name of ['transcript.jsonl', 'transcript_full.jsonl']) {
+    const filePath = path.resolve(logDir, name);
+    try {
+      const st = fs.statSync(filePath);
+      if (st.isFile()) {
+        files.push({ filePath, mtimeMs: st.mtimeMs, size: st.size, sig: transcriptSignature(filePath, st) });
+      }
+    } catch {
+      // Missing mirrors may be deleted or rotated between scans.
+    }
+  }
+  if (files.length === 0) return previous;
+
+  const [primary, companion] = files;
+  const mtimeMs = Math.max(...files.map((file) => file.mtimeMs));
+  const best = !previous ||
+    mtimeMs > previous.effectiveMtimeMs ||
+    (mtimeMs === previous.effectiveMtimeMs && primary.size > previous.size)
+    ? {
+        convId,
+        ...primary,
+        companionFullPath: companion?.filePath ?? '',
+        companionFullSig: companion?.sig ?? '',
+        companionFullMtimeMs: companion?.mtimeMs ?? 0,
+      }
+    : previous;
+  const sources = new Map((previous?.sources ?? []).map((file) => [file.filePath, file]));
+  for (const file of files) sources.set(file.filePath, file);
+  return { ...best, effectiveMtimeMs: Math.max(mtimeMs, previous?.effectiveMtimeMs ?? 0), sources: [...sources.values()] };
+}
+
+function transcriptSignature(filePath, stat) {
+  return `${filePath}|${stat.mtimeMs}:${stat.size}`;
+}
+
+export function resolveConversationTranscriptFile(appDataDirs, convId) {
+  const normId = normalizeConversationId(convId);
+  if (!normId) return null;
+  let entry = null;
+  const names = new Set([convId.trim(), normId]);
+  for (const appData of appDataDirs || []) {
+    for (const name of names) {
+      const logsDir = path.join(appData, 'brain', name, '.system_generated', 'logs');
+      entry = addTranscriptSources(entry, logsDir, normId);
+    }
+  }
+  return entry;
+}
+
+/** Group every transcript source for the same conversation, including across mirrors. */
+export function collectUniqueTranscriptFiles(appDataDirs) {
+  const byConvId = new Map();
+  for (const appData of appDataDirs || []) {
+    const brainDir = path.join(appData, 'brain');
+    let entries = [];
+    try {
+      entries = fs.readdirSync(brainDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const normId = normalizeConversationId(entry.name);
+      if (!normId) continue;
+      const logsDir = path.join(brainDir, entry.name, '.system_generated', 'logs');
+      const group = addTranscriptSources(byConvId.get(normId) ?? null, logsDir, normId);
+      if (group) byConvId.set(normId, group);
+    }
+  }
+  return byConvId;
+}
+
+export function transcriptStepFingerprint(step) {
+  const kind = step.type === 'CHECKPOINT' ? 1 : 0;
+  return `${step.tsMs}|${step.stepIndex}|${step.input_tokens}|${step.cache_read_tokens}|${step.output_tokens}|${kind}`;
+}
+
+/** Match the nth occurrence to the nth occurrence across snapshots of one conversation. */
+export function mergeTranscriptSteps(existing, incoming) {
+  const merged = [...existing];
+  const positions = new Map();
+  for (const [index, step] of existing.entries()) {
+    const fp = transcriptStepFingerprint(step);
+    if (!positions.has(fp)) positions.set(fp, []);
+    positions.get(fp).push(index);
+  }
+  const counts = new Map();
+  for (const step of incoming) {
+    const fp = transcriptStepFingerprint(step);
+    const occ = counts.get(fp) ?? 0;
+    counts.set(fp, occ + 1);
+    const index = positions.get(fp)?.[occ];
+    if (index === undefined) {
+      merged.push(step);
+      continue;
+    }
+
+    const prior = merged[index];
+    if (
+      (step.modelSource === 'explicit' && prior.modelSource !== 'explicit') ||
+      (prior.modelSource === 'legacy' && step.modelSource === 'inherited') ||
+      (!prior.model && step.model)
+    ) {
+      merged[index] = { ...step, model: step.model || prior.model };
+    }
+  }
+  return merged;
+}
+
+/** A checkpoint's inherited model can change as more of the conversation becomes available. */
+export function resolveInheritedTranscriptModels(steps) {
+  let tsMs = -1;
+  let previousModel = '';
+  let lastPlannerModel = '';
+  let sameTimestampPlanner = null;
+  const ordered = [...steps].sort((a, b) =>
+    a.tsMs - b.tsMs ||
+    a.stepIndex - b.stepIndex ||
+    Number(a.type === 'PLANNER_RESPONSE') - Number(b.type === 'PLANNER_RESPONSE'),
+  );
+  return ordered.map((step) => {
+    if (step.tsMs !== tsMs) {
+      tsMs = step.tsMs;
+      previousModel = lastPlannerModel;
+      sameTimestampPlanner = null;
+    }
+    if (step.type === 'PLANNER_RESPONSE' && step.modelSource === 'explicit' && step.tsMs > 0) {
+      lastPlannerModel = step.model;
+      if (step.stepIndex >= 0) sameTimestampPlanner = step;
+      return step;
+    }
+    if (step.type !== 'CHECKPOINT' || step.modelSource !== 'inherited') return step;
+    const model = sameTimestampPlanner && sameTimestampPlanner.stepIndex < step.stepIndex
+      ? sameTimestampPlanner.model
+      : previousModel;
+    return model && model !== step.model ? { ...step, model } : step;
+  });
+}
+
+export function isBillableTranscriptStep(step) {
+  return step.input_tokens + step.cache_read_tokens + step.output_tokens > 0;
+}
+
+function parseTranscriptEventsText(raw) {
+  const steps = [];
+  let lastKnownModel = '';
+  let lastKnownPlannerTsMs = 0;
+  let lastKnownPlannerStepIdx = -1;
+  let firstKnownModel = '';
+  const pendingModelBackfill = [];
+
+  for (const line of String(raw || '').split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || (!trimmed.includes('PLANNER_RESPONSE') && !trimmed.includes('CHECKPOINT'))) continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || !BILLABLE_STEP_TYPES.has(parsed.type)) continue;
+
+      const rawModel = typeof parsed.model === 'string' ? parsed.model.trim() : '';
+      // Never inherit previous timestamps onto invalid/missing created_at records
+      const parsedTs =
+        typeof parsed.created_at === 'string' && parsed.created_at
+          ? Date.parse(parsed.created_at)
+          : Number.NaN;
+      const tsMs = Number.isFinite(parsedTs) && parsedTs > 0 ? Math.trunc(parsedTs) : 0;
+      const stepIndex =
+        Number.isInteger(Number(parsed.step_index)) && Number(parsed.step_index) >= 0
+          ? Number(parsed.step_index)
+          : -1;
+
+      // Always track active model from PLANNER_RESPONSE (even if 0 tokens), and never let
+      // a CHECKPOINT entry overwrite the conversation's active planner model state.
+      if (parsed.type === 'PLANNER_RESPONSE' && rawModel) {
+        lastKnownModel = rawModel;
+        lastKnownPlannerTsMs = tsMs;
+        lastKnownPlannerStepIdx = stepIndex;
+        if (!firstKnownModel) firstKnownModel = rawModel;
+      }
+
+      const inTok = Math.max(0, Number(parsed.input_tokens || 0));
+      const crTok = Math.max(0, Number(parsed.cache_read_tokens || 0));
+      const outTok = Math.max(0, Number(parsed.output_tokens || 0));
+      const hasUsage = inTok + crTok + outTok > 0;
+      if (!hasUsage && (parsed.type !== 'PLANNER_RESPONSE' || !rawModel)) continue;
+
+      // Guard against same-millisecond out-of-order lines where an earlier line had a
+      // larger step_index than this CHECKPOINT: treat that attribution as tentative.
+      const outOfOrderSameMs =
+        parsed.type === 'CHECKPOINT' &&
+        !rawModel &&
+        Boolean(lastKnownModel) &&
+        tsMs > 0 &&
+        lastKnownPlannerTsMs === tsMs &&
+        stepIndex >= 0 &&
+        lastKnownPlannerStepIdx > stepIndex;
+
+      const step = {
+        type: parsed.type,
+        model: rawModel || lastKnownModel || '',
+        modelSource: rawModel ? 'explicit' : 'inherited',
+        modelInferredFromNext: outOfOrderSameMs,
+        input_tokens: inTok,
+        cache_read_tokens: crTok,
+        output_tokens: outTok,
+        created_at: tsMs > 0 ? new Date(tsMs).toISOString() : '',
+        tsMs,
+        stepIndex,
+      };
+      if (!step.model) {
+        pendingModelBackfill.push(step);
+      }
+      steps.push(step);
+    } catch {
+      // Ignore partial line while file is being appended
+    }
+  }
+
+  if (firstKnownModel && pendingModelBackfill.length > 0) {
+    for (const s of pendingModelBackfill) {
+      if (!s.model) {
+        s.model = firstKnownModel;
+        s.modelInferredFromNext = true;
       }
     }
-    fileStepsCache.set(filePath, { sig, steps });
-    if (fileStepsCache.size > 400) {
-      const oldestKey = fileStepsCache.keys().next().value;
-      fileStepsCache.delete(oldestKey);
-    }
-    return steps;
-  } catch {
-    return [];
   }
+
+  return steps;
+}
+
+export function parseTranscriptStepsText(raw = '') {
+  return parseTranscriptEventsText(raw).filter(isBillableTranscriptStep);
+}
+
+/**
+ * Read transcript steps with explicit success/failure status and path-qualified file signature.
+ * Distinguishes read failure (`ok: false`) from a legitimately empty file (`ok: true, steps: []`)
+ * so transient I/O errors never poison cached signatures.
+ */
+export function readTranscriptStepsWithMeta(filePath) {
+  try {
+    const statBefore = fs.statSync(filePath);
+    const sigBefore = transcriptSignature(filePath, statBefore);
+    const hit = fileStepsCache.get(filePath);
+    if (hit && hit.sig === sigBefore) {
+      return hit;
+    }
+
+    const raw = fs.readFileSync(filePath, 'utf8');
+    let statAfter;
+    try {
+      statAfter = fs.statSync(filePath);
+    } catch {
+      // The bytes are still usable if the path was replaced or deleted during the read.
+    }
+    const stable = Boolean(statAfter && sigBefore === transcriptSignature(filePath, statAfter));
+    const events = parseTranscriptEventsText(raw);
+    const result = {
+      ok: true,
+      stable,
+      sig: stable ? sigBefore : '',
+      mtimeMs: statAfter?.mtimeMs ?? statBefore.mtimeMs,
+      steps: events.filter(isBillableTranscriptStep),
+      events,
+    };
+    if (stable) {
+      fileStepsCache.set(filePath, result);
+      if (fileStepsCache.size > 400) {
+        const oldestKey = fileStepsCache.keys().next().value;
+        fileStepsCache.delete(oldestKey);
+      }
+    } else {
+      fileStepsCache.delete(filePath);
+    }
+    return result;
+  } catch {
+    return { ok: false, stable: false, sig: '', mtimeMs: 0, steps: [], events: [] };
+  }
+}
+
+export function readTranscriptEntry(entry, shouldRead = () => true) {
+  let steps = [];
+  const sourceSigs = new Map();
+  for (const source of entry.sources) {
+    if (!shouldRead(source)) continue;
+    const result = readTranscriptStepsWithMeta(source.filePath);
+    if (!result.ok) continue;
+    steps = mergeTranscriptSteps(steps, result.events);
+    sourceSigs.set(source.filePath, result.sig);
+  }
+  return { steps, sourceSigs };
+}
+
+export function readTranscriptStepsCached(filePath) {
+  return readTranscriptStepsWithMeta(filePath).steps;
 }
 
 function resolveWindowCutoffs(anchors = {}, quotaGroups = [], windowKind = 'weekly', nowMs = Date.now()) {
@@ -389,14 +676,23 @@ export function scanWeeklyLocalUsage({
   appDataDirs = null,
   anchors = {},
   quotaGroups = [],
+  ledgerStore = null,
   nowMs = Date.now(),
   ttlMs = 60_000,
   force = false,
 } = {}) {
   const groupCutoffs = resolveGroupCutoffs(anchors, quotaGroups, nowMs);
   const fiveHourCutoffs = resolveFiveHourCutoffs(anchors, quotaGroups, nowMs);
-  const cutoffSig = JSON.stringify({ w: groupCutoffs, f: fiveHourCutoffs });
-  if (!force && !appDataDirs && cachedWeeklySnapshot && cachedWeeklySig === cutoffSig && nowMs - cachedWeeklyAtMs < ttlMs) {
+  const ledgerRevBefore =
+    ledgerStore && typeof ledgerStore.getRevision === 'function' ? ledgerStore.getRevision() : 0;
+  const cutoffSig = JSON.stringify({ w: groupCutoffs, f: fiveHourCutoffs, l: ledgerRevBefore });
+  if (
+    !force &&
+    !appDataDirs &&
+    cachedWeeklySnapshot &&
+    cachedWeeklySig === cutoffSig &&
+    nowMs - cachedWeeklyAtMs < ttlMs
+  ) {
     return cachedWeeklySnapshot;
   }
 
@@ -407,37 +703,36 @@ export function scanWeeklyLocalUsage({
     ...Object.values(fiveHourCutoffs),
   );
   const collectedSteps = [];
+  const uniqueFiles = collectUniqueTranscriptFiles(dirs);
+  const processedConvIds = new Set();
   let scannedSessions = 0;
 
-  for (const appData of dirs) {
-    const brainDir = path.join(appData, 'brain');
-    let entries = [];
-    try {
-      entries = fs.readdirSync(brainDir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const transcriptPath = path.join(
-        brainDir,
-        entry.name,
-        '.system_generated',
-        'logs',
-        'transcript.jsonl',
-      );
-      let stat;
-      try {
-        stat = fs.statSync(transcriptPath);
-      } catch {
-        continue;
+  for (const [convId, entry] of uniqueFiles.entries()) {
+    if (entry.effectiveMtimeMs < minCutoffMs) continue;
+    processedConvIds.add(convId);
+    scannedSessions += 1;
+    let steps;
+    if (typeof ledgerStore?.syncTranscriptEntry === 'function') {
+      steps = ledgerStore.syncTranscriptEntry(convId, entry, nowMs).steps;
+    } else {
+      const batch = readTranscriptEntry(entry);
+      steps = resolveInheritedTranscriptModels(batch.steps).filter(isBillableTranscriptStep);
+      if (batch.sourceSigs.size > 0 && typeof ledgerStore?.ingestConversation === 'function') {
+        const signatures = [...batch.sourceSigs.values()];
+        const sig = signatures.length === entry.sources.length && signatures.every(Boolean)
+          ? JSON.stringify(signatures)
+          : '';
+        steps = ledgerStore.ingestConversation(convId, batch.steps, sig, nowMs)?.steps ?? steps;
+      } else if (typeof ledgerStore?.getConversationSteps === 'function') {
+        steps = ledgerStore.getConversationSteps(convId, minCutoffMs);
       }
-      if (stat.mtimeMs < minCutoffMs) continue;
-      scannedSessions += 1;
-      const fileSteps = readTranscriptStepsCached(transcriptPath);
-      for (const s of fileSteps) collectedSteps.push(s);
     }
+    for (const step of steps) collectedSteps.push(step);
+  }
+
+  if (ledgerStore && typeof ledgerStore.getDeletedSteps === 'function') {
+    const deletedSteps = ledgerStore.getDeletedSteps(processedConvIds, minCutoffMs);
+    for (const s of deletedSteps) collectedSteps.push(s);
   }
 
   const agg = aggregateWeeklySteps(collectedSteps, nowMs - SEVEN_DAYS_MS, groupCutoffs);
@@ -453,9 +748,19 @@ export function scanWeeklyLocalUsage({
   };
 
   if (!appDataDirs) {
-    cachedWeeklySnapshot = result;
-    cachedWeeklySig = cutoffSig;
-    cachedWeeklyAtMs = nowMs;
+    // Only tag the cached snapshot with the revision captured BEFORE querying deleted steps
+    // (or updated only by our own local ingests) so a concurrent cross-process commit landing
+    // mid-scan cannot stamp a stale snapshot with the newer external data_version.
+    const postLedgerRev =
+      ledgerStore && typeof ledgerStore.getRevision === 'function' ? ledgerStore.getRevision() : 0;
+    const beforeDataVer = String(ledgerRevBefore).split(':')[1] ?? '';
+    const afterDataVer = String(postLedgerRev).split(':')[1] ?? '';
+    const externalCommitMidScan = beforeDataVer !== afterDataVer;
+    if (!externalCommitMidScan) {
+      cachedWeeklySnapshot = result;
+      cachedWeeklySig = JSON.stringify({ w: groupCutoffs, f: fiveHourCutoffs, l: postLedgerRev });
+      cachedWeeklyAtMs = nowMs;
+    }
   }
   return result;
 }

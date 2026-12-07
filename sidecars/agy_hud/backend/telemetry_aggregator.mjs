@@ -2,9 +2,12 @@ import {
   ID_RE,
   analyzeConversation,
   listRecentConversations,
+  mergeConversationTranscriptSteps,
+  readConversationTranscript,
   resolveConversationAppData,
+  transcriptStepIndex,
 } from './analyzer.mjs';
-import { computeSpeedMetricsFromFile } from './speed_tracker.mjs';
+import { computeSpeedMetricsFromSteps } from './speed_tracker.mjs';
 import { readConversationSqliteMetrics } from './sqlite_metrics.mjs';
 import {
   buildWeeklyQuotaEstimates,
@@ -224,22 +227,22 @@ export function assembleHudSnapshot({
       : 0;
   const freeTokens = Math.max(0, contextLimit - usedTokens);
 
-  const modelId =
-    (speedMetrics?.upstreamModelId && String(speedMetrics.upstreamModelId).trim()) ||
-    contextSnap?.model?.id ||
-    '';
+  const turns = Array.isArray(speedMetrics?.turns) ? speedMetrics.turns : [];
+  const isCompactOnly = Boolean(turns.at(-1)?.isCompactOnly);
+  const contextModel = isCompactOnly ? null : contextSnap?.model;
+  const modelId = String(speedMetrics?.upstreamModelId || '').trim() || contextModel?.id || '';
   const modelLabel =
     formatCleanModelName(modelId) ||
-    formatCleanModelName(contextSnap?.model?.label) ||
+    formatCleanModelName(contextModel?.label) ||
     '待会话开始';
 
   const breakdown = buildBreakdownCategories(contextSnap?.categories || {}, usedTokens, contextLimit);
 
   const cache = contextSnap?.cache || {};
-  const cumulativeTotalTokens =
+  const fallbackTotalTokens =
     Number(cache.cumulativeInputTokens || 0) + Number(cache.cumulativeOutputTokens || 0);
 
-  // Compute per-turn spend and total session spend (prefer SQLite exact per-turn sums, else fallback)
+  // Prefer per-event usage sums from SQLite or JSONL when available.
   const fallbackLastPrompt = Number(cache.lastPromptTokens || 0);
   const fallbackLastCached = Number(cache.cachedTokens || 0);
   const fallbackLastOut = Number(cache.lastOutputTokens || speedMetrics?.lastOutputTokens || 0);
@@ -270,11 +273,11 @@ export function assembleHudSnapshot({
       ? Number(speedMetrics.lastTurnCostUsd)
       : Math.round(fallbackLastCost * 10000) / 10000;
   const sessionTotalTokens =
-    speedMetrics?.sessionTotalTokens != null && Number(speedMetrics.sessionTotalTokens) > 0
+    speedMetrics?.sessionTotalTokens != null
       ? Number(speedMetrics.sessionTotalTokens)
-      : cumulativeTotalTokens;
+      : fallbackTotalTokens;
   const sessionTotalCostUsd =
-    speedMetrics?.sessionTotalCostUsd != null && Number(speedMetrics.sessionTotalTokens || 0) > 0
+    speedMetrics?.sessionTotalCostUsd != null
       ? Number(speedMetrics.sessionTotalCostUsd)
       : Math.round(fallbackSessionCost * 10000) / 10000;
 
@@ -334,15 +337,16 @@ export function assembleHudSnapshot({
     speed: {
       source: speedMetrics?.source || 'transcript',
       latestTokPerSec: speedMetrics?.latestTokPerSec ?? null,
+      latestStreamTokPerSec: isCompactOnly ? null : speedMetrics?.latestStreamTokPerSec ?? null,
       latestE2eTokPerSec: speedMetrics?.latestE2eTokPerSec ?? null,
       avgTokPerSec: speedMetrics?.avgTokPerSec ?? null,
       lastDurationSec: speedMetrics?.lastDurationSec ?? null,
-      lastStreamSec: speedMetrics?.lastStreamSec ?? null,
-      lastTtftSec: speedMetrics?.lastTtftSec ?? null,
+      lastStreamSec: isCompactOnly ? null : speedMetrics?.lastStreamSec ?? null,
+      lastTtftSec: isCompactOnly ? null : speedMetrics?.lastTtftSec ?? null,
       avgTtftSec: speedMetrics?.avgTtftSec ?? null,
       lastOutputTokens: speedMetrics?.lastOutputTokens ?? Number(cache.lastOutputTokens || 0),
     },
-    turns: Array.isArray(speedMetrics?.turns) ? speedMetrics.turns : [],
+    turns,
     spend: {
       lastTurnTokens,
       lastTurnCostUsd,
@@ -353,7 +357,7 @@ export function assembleHudSnapshot({
       lastHitPct:
         speedMetrics?.lastTurnCacheHitPct != null && Number.isFinite(Number(speedMetrics.lastTurnCacheHitPct))
           ? Number(speedMetrics.lastTurnCacheHitPct)
-          : Number.isFinite(Number(cache.cacheHitRatio))
+          : !isCompactOnly && Number.isFinite(Number(cache.cacheHitRatio))
             ? Number(cache.cacheHitRatio)
             : null,
       lastCachedTokens: Number(cache.cachedTokens || 0),
@@ -367,7 +371,7 @@ export function assembleHudSnapshot({
       cumulativeInputTokens: Number(cache.cumulativeInputTokens || 0),
       cumulativeCachedTokens: Number(cache.cumulativeCachedTokens || 0),
       cumulativeOutputTokens: Number(cache.cumulativeOutputTokens || 0),
-      cumulativeTotalTokens,
+      cumulativeTotalTokens: sessionTotalTokens,
     },
     quota: {
       ok: Boolean(quotaSummary?.ok),
@@ -412,12 +416,18 @@ export async function collectLiveSnapshot({
   if (convId) {
     const appData = resolveConversationAppData(convId);
     if (appData) {
-      contextSnap = await analyzeConversation(appData, convId, { workspaceUris });
-      // Prefer nanosecond-accurate SQLite gen_metadata stream TPS & per-turn totals;
-      // fall back cleanly to transcript.jsonl estimation if DB is unavailable.
+      const transcript = readConversationTranscript(appData, convId);
+      contextSnap = await analyzeConversation(appData, convId, { workspaceUris, transcript });
       speedMetrics = readConversationSqliteMetrics(appData, convId);
-      if (!speedMetrics && contextSnap?.found && contextSnap?.transcriptStats?.path) {
-        speedMetrics = computeSpeedMetricsFromFile(contextSnap.transcriptStats.path);
+      if (!speedMetrics) {
+        speedMetrics = computeSpeedMetricsFromSteps(transcript.steps);
+      } else if (speedMetrics.transcriptSupplement && transcript.steps.some((step) => step.type === 'PLANNER_RESPONSE')) {
+        const positionalBoundaries = transcript.steps.some((step) => step.type === 'USER_INPUT' && transcriptStepIndex(step) < 0);
+        const supplement = positionalBoundaries
+          ? speedMetrics.transcriptSupplement.filter((step) => step.type !== 'USER_INPUT')
+          : speedMetrics.transcriptSupplement;
+        const steps = mergeConversationTranscriptSteps(transcript.steps, supplement, true);
+        speedMetrics = { ...computeSpeedMetricsFromSteps(steps), source: 'sqlite' };
       }
     }
   }

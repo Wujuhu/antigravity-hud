@@ -2,6 +2,6 @@
   "name": "agy-hud",
   "displayName": "AGY HUD",
   "description": "Antigravity 输入栏状态监控与界面增强插件：实时展示上下文占比、生成速度、缓存命中率、剩余额度与每轮消耗，支持悬停详情卡、排版间距调节及 5h / 周额度估算。",
-  "version": "1.1.5",
+  "version": "1.1.6",
   "logo": "assets/logo.svg"
 }

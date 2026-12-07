@@ -1,6 +1,6 @@
 {
   "name": "agy-hud",
-  "version": "1.1.5",
+  "version": "1.1.6",
   "private": false,
   "type": "module",
   "description": "Cross-platform Antigravity composer HUD and UI enhancement plugin with live context, speed, cache, quota telemetry, layout spacing controls, and 5h/weekly quota estimation.",

@@ -12,6 +12,33 @@
 export const HUD_ROOT_ID = 'agy-hud-composer-root';
 export const HUD_POPOVER_ID = 'agy-hud-hover-popover';
 export const HUD_STYLE_ID = 'agy-hud-injected-style';
+const HUD_RUNTIME_VERSION = 1;
+
+const removeHud = `
+    if (window.__agyHudObserver) window.__agyHudObserver.disconnect();
+    window.__agyHudObserver = null;
+    window.__agyHudRuntimeVersion = null;
+    window.__agyHudLatestRender = null;
+    window.__agyHudConversationId = null;
+    window.__agyHudSidecarOpSeq = (window.__agyHudSidecarOpSeq || 0) + 1;
+    clearTimeout(window.__agyHudSidecarTimer);
+    window.__agyHudSidecarTimer = null;
+    if (typeof window.__agyHudUnbindHover === 'function') window.__agyHudUnbindHover();
+    window.__agyHudUnbindHover = null;
+    window.__agyHudPopPointerDown = false;
+    var ids = [${JSON.stringify(HUD_ROOT_ID)}, ${JSON.stringify(HUD_POPOVER_ID)}, ${JSON.stringify(HUD_STYLE_ID)}];
+    for (var i = 0; i < ids.length; i++) {
+      var el = document.getElementById(ids[i]);
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+    }
+    var bars = document.querySelectorAll('.agy-turn-summary-bar');
+    for (var b = 0; b < bars.length; b++) bars[b].remove();
+    if (document.documentElement) {
+      document.documentElement.removeAttribute('data-agy-hud-compact');
+      document.documentElement.style.removeProperty('--agy-hud-lh');
+      document.documentElement.style.removeProperty('--agy-hud-block-gap');
+      document.documentElement.style.removeProperty('--agy-hud-list-gap');
+    }`;
 
 export function buildHudCss() {
   return `
@@ -345,6 +372,13 @@ export function buildHudCss() {
   box-sizing: border-box;
   user-select: text;
 }
+.agy-turn-summary-bar.agy-compact-turn-bar {
+  display: flex;
+  width: 100%;
+  align-self: flex-start;
+  margin: 2px 0 0;
+  padding-left: 4px;
+}
 .agy-turn-summary-bar .agy-turn-sep {
   opacity: 0.42;
   user-select: none;
@@ -446,6 +480,7 @@ html[data-agy-hud-compact="1"] [data-testid="user-input-step"] {
  */
 export function buildHudInjectExpression(snapshot, config) {
   const payloadJson = JSON.stringify({
+    runtimeVersion: HUD_RUNTIME_VERSION,
     snapshot: snapshot || {},
     config: config || {},
     css: buildHudCss(),
@@ -461,6 +496,11 @@ export function buildHudInjectExpression(snapshot, config) {
     var IDS = DATA.ids;
     var snap = DATA.snapshot || {};
     var cfg = DATA.config || {};
+    if (window.__agyHudRuntimeVersion !== DATA.runtimeVersion ||
+        (window.__agyHudObserver && window.__agyHudObserver.__agyHudVersion !== DATA.runtimeVersion)) {
+      (function() { ${removeHud} })();
+      window.__agyHudRuntimeVersion = DATA.runtimeVersion;
+    }
 
     function esc(s) {
       return String(s == null ? '' : s)
@@ -478,6 +518,10 @@ export function buildHudInjectExpression(snapshot, config) {
       if (v >= 10000) return (v / 1000).toFixed(1).replace(/\\.0$/, '') + 'k';
       if (v >= 1000) return (v / 1000).toFixed(1) + 'k';
       return String(Math.round(v));
+    }
+
+    function sessionTotalTokens() {
+      return Number((snap.spend || {}).sessionTotalTokens ?? (snap.cache || {}).cumulativeTotalTokens ?? 0);
     }
 
     function fmtDur(ms) {
@@ -668,7 +712,7 @@ export function buildHudInjectExpression(snapshot, config) {
             segments.push('<span class="agy-hud-seg"><span class="agy-hud-muted">缓存</span> ' + esc(Math.round(cac.lastHitPct)) + '%</span>');
           }
         } else if (id === 'tokens') {
-          segments.push('<span class="agy-hud-seg">' + esc(fmtTok(cac.cumulativeTotalTokens)) + '</span>');
+          segments.push('<span class="agy-hud-seg">' + esc(fmtTok(sessionTotalTokens())) + '</span>');
         } else if (id === 'model') {
           var mName = mdl.label || mdl.id;
           if (mName && mName !== '待会话开始') {
@@ -776,11 +820,7 @@ export function buildHudInjectExpression(snapshot, config) {
                 ? lastTurnFallback.totalCostUsd
                 : 0,
           );
-          var totalTok = Number(
-            sp.sessionTotalTokens != null && Number(sp.sessionTotalTokens) > 0
-              ? sp.sessionTotalTokens
-              : cac.cumulativeTotalTokens || 0,
-          );
+          var totalTok = sessionTotalTokens();
           var totalUsd = Number(sp.sessionTotalCostUsd != null ? sp.sessionTotalCostUsd : 0);
           var turnSpendText = turnTok > 0 ? fmtTok(turnTok) + ' · ' + fmtUsd(turnUsd) : '0 · $0.00';
           var totalSpendText = totalTok > 0 ? fmtTok(totalTok) + ' · ' + fmtUsd(totalUsd) : '0 · $0.00';
@@ -864,6 +904,10 @@ export function buildHudInjectExpression(snapshot, config) {
     }
 
     function bindHoverEvents(pillEl, popEl) {
+      if (pillEl.__agyHudBoundPopover === popEl) return;
+      if (window.__agyHudUnbindHover) window.__agyHudUnbindHover();
+      pillEl.__agyHudBoundPopover = popEl;
+
       // Freeze popover DOM innerHTML updates while pointer is pressed inside popover so click is never dropped
       popEl.onmousedown = function(ev) {
         if (ev.target && ev.target.closest && ev.target.closest('[data-agy-action="open-sidecar"]')) {
@@ -871,11 +915,8 @@ export function buildHudInjectExpression(snapshot, config) {
           ev.stopPropagation();
         }
       };
-      if (!window.__agyHudPopMouseUpBound) {
-        window.__agyHudPopMouseUpBound = true;
-        window.addEventListener('mouseup', function() {
-          window.__agyHudPopPointerDown = false;
-        }, true);
+      function releasePointer() {
+        window.__agyHudPopPointerDown = false;
       }
 
       // Run toggle sequence strictly on click (+ setTimeout 0) so the user's own mouseup/click
@@ -888,10 +929,20 @@ export function buildHudInjectExpression(snapshot, config) {
         ev.stopPropagation();
         popEl.classList.remove('is-visible');
 
+        clearTimeout(window.__agyHudSidecarTimer);
+        window.__agyHudSidecarTimer = null;
         var opSeq = (window.__agyHudSidecarOpSeq = (window.__agyHudSidecarOpSeq || 0) + 1);
 
         function isCurrent() {
           return window.__agyHudSidecarOpSeq === opSeq;
+        }
+
+        function scheduleSidecarStep(fn, delay) {
+          if (!isCurrent()) return;
+          window.__agyHudSidecarTimer = setTimeout(function() {
+            window.__agyHudSidecarTimer = null;
+            if (isCurrent()) fn();
+          }, delay);
         }
 
         function isVisible(el) {
@@ -904,7 +955,7 @@ export function buildHudInjectExpression(snapshot, config) {
         }
 
         function fireClick(el) {
-          if (!el) return;
+          if (!el || !isCurrent()) return;
           try {
             el.focus && el.focus({ preventScroll: true });
           } catch (e) {}
@@ -942,7 +993,7 @@ export function buildHudInjectExpression(snapshot, config) {
               return;
             }
             if (Date.now() < deadline) {
-              setTimeout(tick, step);
+              scheduleSidecarStep(tick, step);
             }
           }
           tick();
@@ -1054,8 +1105,7 @@ export function buildHudInjectExpression(snapshot, config) {
         }
 
         // Defer to next macrotask so current click event lifecycle completes cleanly
-        setTimeout(function() {
-          if (!isCurrent()) return;
+        scheduleSidecarStep(function() {
           var toggleBtn = document.querySelector('[data-testid="toggle-aux-sidebar"]');
           if (!toggleBtn || !isVisible(toggleBtn)) return;
           var isExpanded = toggleBtn.getAttribute('aria-expanded') === 'true';
@@ -1097,8 +1147,6 @@ export function buildHudInjectExpression(snapshot, config) {
         }, 0);
       };
 
-      if (pillEl.__agyHudBound) return;
-      pillEl.__agyHudBound = true;
       var showTimer = null;
       var hideTimer = null;
 
@@ -1125,29 +1173,43 @@ export function buildHudInjectExpression(snapshot, config) {
         }, 380);
       }
 
+      function cancelClose() {
+        clearTimeout(hideTimer);
+      }
+
+      function onKeyDown(ev) {
+        if (ev.key === 'Escape') popEl.classList.remove('is-visible');
+      }
+
+      function onOutsideMouseDown(ev) {
+        if (popEl.classList.contains('is-visible') && !popEl.contains(ev.target) && !pillEl.contains(ev.target)) {
+          popEl.classList.remove('is-visible');
+        }
+      }
+
       pillEl.addEventListener('mouseenter', openPop);
       pillEl.addEventListener('mouseleave', scheduleClose);
-      popEl.addEventListener('mouseenter', function() { clearTimeout(hideTimer); });
+      popEl.addEventListener('mouseenter', cancelClose);
       popEl.addEventListener('mouseleave', scheduleClose);
+      window.addEventListener('mouseup', releasePointer, true);
+      window.addEventListener('keydown', onKeyDown);
+      window.addEventListener('mousedown', onOutsideMouseDown, true);
 
-      if (!window.__agyHudGlobalEscBound) {
-        window.__agyHudGlobalEscBound = true;
-        window.addEventListener('keydown', function(ev) {
-          if (ev.key === 'Escape') {
-            var p = document.getElementById(IDS.popover);
-            if (p) p.classList.remove('is-visible');
-          }
-        });
-        window.addEventListener('mousedown', function(ev) {
-          var p = document.getElementById(IDS.popover);
-          var r = document.getElementById(IDS.root);
-          if (p && p.classList.contains('is-visible')) {
-            if (!p.contains(ev.target) && (!r || !r.contains(ev.target))) {
-              p.classList.remove('is-visible');
-            }
-          }
-        }, true);
-      }
+      window.__agyHudUnbindHover = function() {
+        clearTimeout(showTimer);
+        clearTimeout(hideTimer);
+        releasePointer();
+        pillEl.removeEventListener('mouseenter', openPop);
+        pillEl.removeEventListener('mouseleave', scheduleClose);
+        popEl.removeEventListener('mouseenter', cancelClose);
+        popEl.removeEventListener('mouseleave', scheduleClose);
+        popEl.onmousedown = null;
+        popEl.onclick = null;
+        pillEl.__agyHudBoundPopover = null;
+        window.removeEventListener('mouseup', releasePointer, true);
+        window.removeEventListener('keydown', onKeyDown);
+        window.removeEventListener('mousedown', onOutsideMouseDown, true);
+      };
     }
 
     function fmtSec(sec) {
@@ -1189,76 +1251,194 @@ export function buildHudInjectExpression(snapshot, config) {
       root.style.setProperty('--agy-hud-list-gap', String(lg) + 'px');
     }
 
-    function extractToolbarStepMeta(tb) {
+    function findChildFiber(parent, first, second) {
+      for (var child = parent.child; child; child = child.sibling) {
+        if (child === first || child === second) return child;
+      }
+      return null;
+    }
+
+    function committedFiber(fiber) {
+      if (!fiber || !fiber.alternate) return fiber;
+      var first = fiber;
+      var second = fiber.alternate;
+      while (first.return && second.return) {
+        var parent = first.return;
+        var otherParent = parent.alternate;
+        if (!otherParent) break;
+        if (parent.child === otherParent.child) {
+          // A bailed-out subtree shares children across both parent versions.
+          var sharedChild = findChildFiber(parent, first, second);
+          if (sharedChild) return sharedChild === first ? fiber : fiber.alternate;
+          break;
+        }
+        if (parent === second.return && (
+          findChildFiber(parent, first, second) === second || findChildFiber(otherParent, first, second) === first
+        )) {
+          first = otherParent;
+          second = parent;
+        } else {
+          first = parent;
+          second = otherParent;
+        }
+      }
+      return first.stateNode && first.stateNode.current === second ? fiber.alternate : fiber;
+    }
+
+    function sourceStepInfo(metadata) {
+      return metadata && metadata.sourceTrajectoryStepInfo;
+    }
+
+    var CHAT_PANE_SELECTOR = '[data-testid="chat-pane"], [data-testid="cascade-pane"], [data-testid="conversation-pane"]';
+
+    function readReactNode(element) {
+      var result = { fiber: null, props: null };
+      var keys = Object.keys(element);
+      for (var k = 0; k < keys.length; k++) {
+        var key = keys[k];
+        if (key.indexOf('__reactFiber$') === 0 || key.indexOf('__reactInternalInstance$') === 0) {
+          result.fiber = committedFiber(element[key]);
+        } else if (key.indexOf('__reactProps$') === 0) {
+          result.props = element[key];
+        }
+      }
+      return result;
+    }
+
+    function findSharedPaneOwners() {
+      var panes = document.querySelectorAll(CHAT_PANE_SELECTOR + ', [role="log"]');
+      var shared = new Set();
+      if (panes.length < 2) return shared;
+      var seen = new Set();
+      for (var i = 0; i < panes.length; i++) {
+        var pane = panes[i];
+        if (!pane.matches(CHAT_PANE_SELECTOR) && pane.closest(CHAT_PANE_SELECTOR)) continue;
+        for (var owner = readReactNode(pane).fiber; owner; owner = committedFiber(owner.return)) {
+          if (shared.has(owner)) break;
+          if (seen.has(owner)) shared.add(owner);
+          else seen.add(owner);
+        }
+      }
+      return shared;
+    }
+
+    function propsCascadeId(p) {
+      if (!p) return '';
+      var direct = p.sourceTrajectoryStepInfo;
+      var metadata = sourceStepInfo(p.metadata);
+      var step = sourceStepInfo(p.step && p.step.metadata);
+      var id = p.cascadeId || (p.trajectorySlice && p.trajectorySlice.cascadeId) ||
+        (p.step && p.step.cascadeId) || (direct && direct.cascadeId) ||
+        (metadata && metadata.cascadeId) || (step && step.cascadeId);
+      return typeof id === 'string' ? id : '';
+    }
+
+    function extractStepMeta(element, isToolbar, sharedPaneOwners) {
+      var result = { cascadeId: '', pane: null, maxStep: -1, maxMeta: -1 };
       try {
-        var keys = Object.keys(tb);
-        var fk = '';
-        for (var k = 0; k < keys.length; k++) {
-          if (keys[k].indexOf('__reactFiber$') === 0 || keys[k].indexOf('__reactInternalInstance$') === 0) {
-            fk = keys[k];
-            break;
+        var pane = element.closest(CHAT_PANE_SELECTOR) || element.closest('[role="log"]');
+        var paneFiber = null;
+        result.pane = pane;
+        if (pane) {
+          var paneNode = readReactNode(pane);
+          paneFiber = paneNode.fiber;
+          result.cascadeId = propsCascadeId(paneFiber && paneFiber.memoizedProps) ||
+            propsCascadeId(paneNode.props) || pane.getAttribute('data-cascade-id') || '';
+        }
+        var react = readReactNode(element);
+        var fiber = react.fiber;
+        var domProps = react.props;
+        var steps = null;
+        var trajectory = null;
+        var slice = null;
+        var directStep = -1;
+        var directMeta = -1;
+        for (var i = 0; i < 25 && (fiber || domProps); i++) {
+          var owner = fiber;
+          if (owner && sharedPaneOwners.has(owner)) break;
+          var host = owner && owner.stateNode;
+          if (pane && host && host !== pane && typeof host.contains === 'function' && host.contains(pane)) break;
+          var atPane = pane && owner && (owner === paneFiber || host === pane);
+          if (atPane) paneFiber = owner;
+          var p = domProps || owner.memoizedProps;
+          if (domProps) domProps = null;
+          else fiber = committedFiber(owner.return);
+          if (!p) {
+            if (atPane) break;
+            continue;
+          }
+
+          var trajectorySlice = p.trajectorySlice;
+          var ownsTrajectory = Array.isArray(p.trajectorySteps) ||
+            (trajectorySlice && typeof trajectorySlice === 'object');
+          if (!result.cascadeId) result.cascadeId = propsCascadeId(p);
+          var sources = [p.sourceTrajectoryStepInfo, sourceStepInfo(p.metadata), sourceStepInfo(p.step && p.step.metadata)];
+          for (var j = 0; j < sources.length; j++) {
+            var src = sources[j];
+            if (!src) continue;
+            if (directStep < 0 && Number.isInteger(src.stepIndex) && src.stepIndex >= 0) directStep = src.stepIndex;
+            if (directMeta < 0 && Number.isInteger(src.metadataIndex) && src.metadataIndex >= 0) directMeta = src.metadataIndex;
+          }
+          if (Array.isArray(p.trajectorySteps) && Number.isInteger(p.trajectoryLength)) {
+            trajectory = p;
+          }
+          if (trajectorySlice && Array.isArray(trajectorySlice.stepsInSlice)) {
+            slice = trajectorySlice;
+          }
+          if (!result.pane && ownsTrajectory) result.pane = owner || p;
+          if (isToolbar) {
+            if (!steps && Array.isArray(p.steps) && 'showThumbsUpDown' in p) steps = p.steps;
+          } else {
+            if (!steps && p.step) steps = [p.step];
+          }
+          if (atPane || ownsTrajectory) break;
+        }
+        var paneOwner = paneFiber && committedFiber(paneFiber.return);
+        var paneProps = paneOwner && !sharedPaneOwners.has(paneOwner) &&
+          typeof paneOwner.stateNode?.contains !== 'function' && paneOwner.memoizedProps;
+        if (!trajectory && !slice && paneProps) {
+          if (Array.isArray(paneProps.trajectorySteps) && Number.isInteger(paneProps.trajectoryLength)) {
+            trajectory = paneProps;
+          } else if (Array.isArray(paneProps.trajectorySlice?.stepsInSlice)) {
+            slice = paneProps.trajectorySlice;
+          } else if (Array.isArray(paneProps.trajectorySteps)) {
+            trajectory = paneProps;
           }
         }
-        if (!fk) return null;
-        var f = tb[fk];
-        var nrcProps = null;
-        var iEcProps = null;
-        var sliceProps = null;
-        for (var i = 0; i < 20 && f; i++) {
-          var p = f.memoizedProps;
-          if (p) {
-            if (!nrcProps && Array.isArray(p.steps) && 'showThumbsUpDown' in p) nrcProps = p;
-            if (!iEcProps && p.cascadeId && Array.isArray(p.trajectorySteps) && typeof p.trajectoryLength === 'number') {
-              iEcProps = p;
-            }
-            if (!sliceProps && p.trajectorySlice && Array.isArray(p.trajectorySlice.stepsInSlice)) {
-              sliceProps = p;
-            }
-          }
-          if (nrcProps && (iEcProps || sliceProps)) break;
-          f = f.return;
-        }
-        if (!nrcProps) return null;
-        var tSteps = iEcProps
-          ? iEcProps.trajectorySteps
-          : sliceProps && sliceProps.trajectorySlice
-            ? sliceProps.trajectorySlice.stepsInSlice
-            : [];
-        var base = iEcProps
-          ? iEcProps.trajectoryLength - tSteps.length
-          : sliceProps && sliceProps.trajectorySlice && typeof sliceProps.trajectorySlice.totalStepsLength === 'number'
-            ? sliceProps.trajectorySlice.totalStepsLength - tSteps.length
-            : 0;
-        var maxStep = -1;
-        var maxMeta = -1;
-        for (var sIdx = 0; sIdx < nrcProps.steps.length; sIdx++) {
-          var s = nrcProps.steps[sIdx];
-          if (!s) continue;
-          var srcInfo = s.metadata && s.metadata.sourceTrajectoryStepInfo;
-          var si = srcInfo && typeof srcInfo.stepIndex === 'number' ? srcInfo.stepIndex : -1;
+        var tSteps = trajectory ? trajectory.trajectorySteps : slice ? slice.stepsInSlice : [];
+        var total = trajectory ? trajectory.trajectoryLength : slice && slice.totalStepsLength;
+        var base = Number.isInteger(total) ? total - tSteps.length : 0;
+        for (var sIdx = 0; steps && sIdx < steps.length; sIdx++) {
+          var step = steps[sIdx];
+          if (!step) continue;
+          var info = sourceStepInfo(step.metadata);
+          var stepCascadeId = step.cascadeId || (info && info.cascadeId);
+          if (!result.cascadeId && typeof stepCascadeId === 'string') result.cascadeId = stepCascadeId;
+          var si = info && Number.isInteger(info.stepIndex) ? info.stepIndex : -1;
           if (si < 0 && tSteps.length > 0) {
-            var pos = tSteps.indexOf(s);
+            var pos = tSteps.indexOf(step);
             if (pos >= 0) si = base + pos;
           }
-          if (si > maxStep) maxStep = si;
-          if (srcInfo && typeof srcInfo.metadataIndex === 'number' && srcInfo.metadataIndex > maxMeta) {
-            maxMeta = srcInfo.metadataIndex;
-          }
+          if (isToolbar || result.maxStep < 0) result.maxStep = Math.max(si, result.maxStep);
+          if (info && Number.isInteger(info.metadataIndex)) result.maxMeta = Math.max(info.metadataIndex, result.maxMeta);
         }
-        if (maxStep < 0 && maxMeta < 0) return null;
-        return { maxStep: maxStep, maxMeta: maxMeta };
-      } catch (e) {
-        return null;
-      }
+        if (!result.cascadeId) result.cascadeId = propsCascadeId(paneProps);
+        if (!isToolbar && directStep >= 0) result.maxStep = directStep;
+        if (result.maxStep < 0 && result.maxMeta < 0) {
+          result.maxStep = directStep;
+          result.maxMeta = directMeta;
+        }
+      } catch (e) {}
+      return result;
     }
 
     function matchTurnForToolbar(turns, meta, fallbackIdx) {
       if (!Array.isArray(turns) || turns.length === 0) return null;
-      if (meta) {
+      if (meta.maxStep >= 0 || meta.maxMeta >= 0) {
         if (meta.maxStep >= 0) {
           for (var i = 0; i < turns.length; i++) {
             var t = turns[i];
-            if (meta.maxStep >= t.startStepIdx && (t.endStepIdx < 0 || meta.maxStep <= t.endStepIdx)) {
+            if (t.startStepIdx >= 0 && meta.maxStep >= t.startStepIdx && (t.endStepIdx < 0 || meta.maxStep <= t.endStepIdx)) {
               return t;
             }
           }
@@ -1271,6 +1451,7 @@ export function buildHudInjectExpression(snapshot, config) {
             }
           }
         }
+        return null;
       }
       if (fallbackIdx >= 0 && fallbackIdx < turns.length) {
         return turns[fallbackIdx];
@@ -1306,39 +1487,91 @@ export function buildHudInjectExpression(snapshot, config) {
       return parts.join('<span class="agy-turn-sep">·</span>');
     }
 
+    var USER_BUBBLE_SELECTOR = '[data-testid="user-message-bubble"]';
+
+    function findUserStepHost(bubble) {
+      var el = bubble.parentElement;
+      var fallback = null;
+      for (var i = 0; i < 6 && el && el !== document.body; i++) {
+        if (el.querySelectorAll(USER_BUBBLE_SELECTOR).length !== 1) break;
+        if (!fallback) fallback = el;
+        if (el.matches('[data-testid="user-input-step"]') || el.querySelector('[data-testid="user-message-actions"]')) return el;
+        el = el.parentElement;
+      }
+      return fallback;
+    }
+
+    function clearStaleTurnBars(activeBars) {
+      var bars = document.querySelectorAll('.agy-turn-summary-bar');
+      for (var i = 0; i < bars.length; i++) {
+        if (!activeBars || !activeBars.has(bars[i])) bars[i].remove();
+      }
+    }
+
     function renderTurnSummaries(theme) {
       var turns = Array.isArray(snap.turns) ? snap.turns : [];
       var enabled = cfg.showTurnSummary !== false && turns.length > 0;
       if (!enabled) {
-        var existing = document.querySelectorAll('.agy-turn-summary-bar');
-        for (var r = 0; r < existing.length; r++) existing[r].remove();
+        clearStaleTurnBars();
         return;
       }
 
-      var toolbars = document.querySelectorAll('[data-testid="cascade-system-message-toolbar"]');
-      if (!toolbars || toolbars.length === 0) return;
+      var replyTurns = [];
+      var compactByStep = Object.create(null);
+      var hasCompactTurns = false;
+      for (var ti = 0; ti < turns.length; ti++) {
+        var tItem = turns[ti];
+        if (tItem && tItem.isCompactOnly) {
+          if (typeof tItem.startStepIdx === 'number' && tItem.startStepIdx >= 0) {
+            compactByStep[tItem.startStepIdx] = tItem;
+            hasCompactTurns = true;
+          }
+        } else if (tItem) {
+          replyTurns.push(tItem);
+        }
+      }
+
+      var activeBars = new Set();
+      var toolbars = Array.from(document.querySelectorAll('[data-testid="cascade-system-message-toolbar"]'));
+      var sharedPaneOwners = findSharedPaneOwners();
+      var toolbarMeta = toolbars.map(function(tb) { return extractStepMeta(tb, true, sharedPaneOwners); });
+      var positional = toolbars.length > 0 && toolbars.length === replyTurns.length &&
+        toolbarMeta.every(function(meta) { return meta.maxStep < 0 && meta.maxMeta < 0; });
+      var inspectBubbles = hasCompactTurns || positional || toolbarMeta.some(function(meta) { return !meta.cascadeId; });
+      var bubbles = inspectBubbles ? Array.from(document.querySelectorAll(USER_BUBBLE_SELECTOR)) : [];
+      var bubbleMeta = bubbles.map(function(bubble) { return extractStepMeta(bubble, false, sharedPaneOwners); });
+      var panes = new Set(document.querySelectorAll(CHAT_PANE_SELECTOR));
+      var paneIds = new Map();
+      var allMeta = toolbarMeta.concat(bubbleMeta);
+      var hasOtherConversation = false;
+      var hasUnscopedMessage = false;
+      for (var mi = 0; mi < allMeta.length; mi++) {
+        var info = allMeta[mi];
+        if (info.pane) {
+          panes.add(info.pane);
+          if (info.cascadeId) {
+            if (!paneIds.has(info.pane)) paneIds.set(info.pane, info.cascadeId);
+            else if (paneIds.get(info.pane) !== info.cascadeId) paneIds.set(info.pane, null);
+          }
+        } else hasUnscopedMessage = true;
+        if (info.cascadeId && info.cascadeId !== snap.conversationId) hasOtherConversation = true;
+      }
+      var singlePane = panes.size === 0 || (panes.size === 1 && !hasUnscopedMessage);
+      function belongsToSnapshot(meta) {
+        if (meta.cascadeId) return meta.cascadeId === snap.conversationId;
+        if (paneIds.has(meta.pane)) return paneIds.get(meta.pane) === snap.conversationId;
+        return singlePane && !hasOtherConversation;
+      }
+      positional = positional && toolbarMeta.every(belongsToSnapshot) && bubbleMeta.every(belongsToSnapshot);
 
       for (var i = 0; i < toolbars.length; i++) {
+        if (!belongsToSnapshot(toolbarMeta[i])) continue;
         var tb = toolbars[i];
-        // Clean up any legacy sibling bar placed above the toolbar in earlier versions
-        var legacyPrev = tb.previousElementSibling;
-        if (legacyPrev && legacyPrev.classList && legacyPrev.classList.contains('agy-turn-summary-bar')) {
-          legacyPrev.remove();
-        }
+        var turn = matchTurnForToolbar(replyTurns, toolbarMeta[i], positional ? i : -1);
+        var html = buildTurnSummaryHtml(turn);
+        if (!html) continue;
         var row = tb.querySelector(':scope > div') || tb;
         var bar = row.querySelector(':scope > .agy-turn-summary-bar');
-
-        var meta = extractToolbarStepMeta(tb);
-        var turn = matchTurnForToolbar(turns, meta, i);
-        if (!turn) {
-          if (bar) bar.remove();
-          continue;
-        }
-        var html = buildTurnSummaryHtml(turn);
-        if (!html) {
-          if (bar) bar.remove();
-          continue;
-        }
         if (!bar) {
           bar = document.createElement('span');
           bar.className = 'agy-turn-summary-bar';
@@ -1352,7 +1585,34 @@ export function buildHudInjectExpression(snapshot, config) {
           bar.setAttribute('data-agy-turn-html', html);
           bar.innerHTML = html;
         }
+        activeBars.add(bar);
       }
+
+      for (var bi = 0; hasCompactTurns && bi < bubbles.length; bi++) {
+        var meta = bubbleMeta[bi];
+        if (!belongsToSnapshot(meta)) continue;
+        var cHtml = buildTurnSummaryHtml(compactByStep[meta.maxStep]);
+        if (!cHtml) continue;
+        var host = findUserStepHost(bubbles[bi]);
+        if (!host) continue;
+        var cBar = host.querySelector(':scope > .agy-compact-turn-bar');
+        if (!cBar) {
+          cBar = document.createElement('div');
+          cBar.className = 'agy-turn-summary-bar agy-compact-turn-bar';
+          cBar.setAttribute('data-agy-compact-bar', '1');
+          host.appendChild(cBar);
+        } else if (host.lastElementChild !== cBar) {
+          host.appendChild(cBar);
+        }
+        cBar.setAttribute('data-agy-theme', theme);
+        if (cBar.getAttribute('data-agy-turn-html') !== cHtml) {
+          cBar.setAttribute('data-agy-turn-html', cHtml);
+          cBar.innerHTML = cHtml;
+        }
+        activeBars.add(cBar);
+      }
+
+      clearStaleTurnBars(activeBars);
     }
 
     function mountAndRender() {
@@ -1415,32 +1675,40 @@ export function buildHudInjectExpression(snapshot, config) {
       return true;
     }
 
+    var conversationId = snap.conversationId || '';
+    if (window.__agyHudConversationId !== conversationId) {
+      clearStaleTurnBars();
+      window.__agyHudConversationId = conversationId;
+    }
     window.__agyHudLatestRender = mountAndRender;
     var mounted = mountAndRender();
 
     if (!window.__agyHudObserver && typeof MutationObserver === 'function' && document.body) {
       var pending = false;
-      window.__agyHudObserver = new MutationObserver(function(mutations) {
-        var relevant = false;
-        for (var m = 0; m < mutations.length; m++) {
-          var tgt = mutations[m].target;
-          if (tgt && tgt.closest && (tgt.closest('#' + IDS.root) || tgt.closest('#' + IDS.popover) || tgt.closest('.agy-turn-summary-bar'))) {
-            continue;
-          }
-          relevant = true;
-          break;
-        }
-        if (!relevant) return;
+      function isHudNode(node) {
+        var el = node && (node.closest ? node : node.parentElement);
+        return el && (el.closest('#' + IDS.root) || el.closest('#' + IDS.popover) ||
+          el.closest('#' + IDS.style) || el.closest('.agy-turn-summary-bar'));
+      }
+      var observer = new MutationObserver(function(mutations) {
         if (pending) return;
+        var relevant = mutations.some(function(mutation) {
+          if (isHudNode(mutation.target)) return false;
+          var changed = Array.from(mutation.addedNodes).concat(Array.from(mutation.removedNodes));
+          return changed.some(function(node) { return !isHudNode(node); });
+        });
+        if (!relevant) return;
         pending = true;
         requestAnimationFrame(function() {
           pending = false;
-          if (typeof window.__agyHudLatestRender === 'function') {
+          if (window.__agyHudObserver === observer && typeof window.__agyHudLatestRender === 'function') {
             window.__agyHudLatestRender();
           }
         });
       });
-      window.__agyHudObserver.observe(document.body, { childList: true, subtree: true });
+      observer.__agyHudVersion = DATA.runtimeVersion;
+      window.__agyHudObserver = observer;
+      observer.observe(document.body, { childList: true, subtree: true });
     }
 
     return { ok: true, mounted: mounted };
@@ -1453,24 +1721,7 @@ export function buildHudInjectExpression(snapshot, config) {
 export function buildHudRemoveExpression() {
   return `(function() {
   try {
-    if (window.__agyHudObserver) {
-      window.__agyHudObserver.disconnect();
-      window.__agyHudObserver = null;
-    }
-    window.__agyHudLatestRender = null;
-    var ids = [${JSON.stringify(HUD_ROOT_ID)}, ${JSON.stringify(HUD_POPOVER_ID)}, ${JSON.stringify(HUD_STYLE_ID)}];
-    for (var i = 0; i < ids.length; i++) {
-      var el = document.getElementById(ids[i]);
-      if (el && el.parentNode) el.parentNode.removeChild(el);
-    }
-    var bars = document.querySelectorAll('.agy-turn-summary-bar');
-    for (var b = 0; b < bars.length; b++) bars[b].remove();
-    if (document.documentElement) {
-      document.documentElement.removeAttribute('data-agy-hud-compact');
-      document.documentElement.style.removeProperty('--agy-hud-lh');
-      document.documentElement.style.removeProperty('--agy-hud-block-gap');
-      document.documentElement.style.removeProperty('--agy-hud-list-gap');
-    }
+    ${removeHud}
     return { ok: true, removed: true };
   } catch (e) {
     return { ok: false, error: String(e) };

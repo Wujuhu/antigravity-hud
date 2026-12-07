@@ -247,7 +247,7 @@ export async function discoverCdpTargets(
   };
 }
 
-export function cdpEvaluate(wsUrl, expression, { timeoutMs = 2500 } = {}) {
+export function cdpEvaluate(wsUrl, expression, { timeoutMs = 2500, shouldEvaluate = () => true, onSent } = {}) {
   return new Promise((resolve, reject) => {
     if (typeof WebSocket !== 'function') {
       reject(new Error('当前 Node.js 版本不支持原生 WebSocket（需要 Node.js >= 22.5.0）'));
@@ -292,6 +292,10 @@ export function cdpEvaluate(wsUrl, expression, { timeoutMs = 2500 } = {}) {
 
     ws.addEventListener('open', () => {
       try {
+        if (!shouldEvaluate()) {
+          finish(null, null);
+          return;
+        }
         ws.send(
           JSON.stringify({
             id: reqId,
@@ -299,6 +303,7 @@ export function cdpEvaluate(wsUrl, expression, { timeoutMs = 2500 } = {}) {
             params: { expression, returnByValue: true },
           }),
         );
+        onSent?.();
       } catch (err) {
         finish(err instanceof Error ? err : new Error('CDP 消息发送失败'));
       }
@@ -343,11 +348,14 @@ export async function pushExpressionToTargets({
   expression = '',
   buildExpressionForTarget = null,
   targetsOverride = null,
+  exactPort = false,
+  injectedPorts = null,
   timeoutMs = 2500,
+  shouldEvaluate = () => true,
 } = {}) {
   const discovery = targetsOverride
     ? { ok: true, port, targets: targetsOverride }
-    : await discoverCdpTargets(port, { timeoutMs: Math.min(timeoutMs, 1500) });
+    : await (exactPort ? listCdpTargets : discoverCdpTargets)(port, { timeoutMs: Math.min(timeoutMs, 1500) });
   const activePort = discovery.port || port;
   if (!discovery.ok) {
     return {
@@ -366,14 +374,25 @@ export async function pushExpressionToTargets({
   let lastError = '';
 
   for (const target of discovery.targets) {
+    if (!shouldEvaluate()) break;
     try {
       const targetConvId = extractConversationIdFromUrl(target.url);
       if (targetConvId) detectedConversationId = targetConvId;
       const expr = typeof buildExpressionForTarget === 'function'
         ? await buildExpressionForTarget(target, targetConvId)
         : expression;
-      if (!expr) continue;
-      const val = await cdpEvaluate(target.webSocketDebuggerUrl, expr, { timeoutMs });
+      if (!expr || !shouldEvaluate()) continue;
+      const val = await cdpEvaluate(target.webSocketDebuggerUrl, expr, {
+        timeoutMs,
+        shouldEvaluate,
+        // A sent expression may have mounted before the reply arrived or even if the reply is lost.
+        onSent: injectedPorts && (() => injectedPorts.add(activePort)),
+      });
+      if (!shouldEvaluate()) break;
+      if (val?.ok === false) {
+        lastError = val.error || '页面执行脚本失败';
+        continue;
+      }
       injectedCount += 1;
       if (val && val.mounted) {
         anchorFound = true;
@@ -391,5 +410,23 @@ export async function pushExpressionToTargets({
     anchorFound,
     detectedConversationId,
     error: injectedCount === 0 ? lastError || '未找到 Antigravity 主窗口页面' : '',
+  };
+}
+
+export async function removeExpressionFromInjectedPorts({ port, injectedPorts, expression }) {
+  if (injectedPorts.size === 0) return pushExpressionToTargets({ port, expression });
+
+  const results = [];
+  for (const injectedPort of injectedPorts) {
+    const result = await pushExpressionToTargets({ port: injectedPort, expression, exactPort: true });
+    if (result.targetCount === result.injectedCount) injectedPorts.delete(injectedPort);
+    results.push(result);
+  }
+  const primary = results.find((result) => result.connected) || results[0];
+  return {
+    ...primary,
+    targetCount: results.reduce((count, result) => count + (result.targetCount || 0), 0),
+    injectedCount: results.reduce((count, result) => count + result.injectedCount, 0),
+    failedPorts: [...injectedPorts],
   };
 }
