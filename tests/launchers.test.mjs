@@ -204,7 +204,7 @@ test('createLauncherReconciler skips generation when launcher exists and auto-re
   assert.equal(emptyGenCalls, 1); // Cooldown respected!
 });
 
-test('dynamic port 0 works on Windows & macOS launchers and DevToolsActivePort discovery falls back cleanly', async () => {
+test('dynamic launchers use only Antigravity’s port file and fixed launchers use only their configured port', async () => {
   // 1. Windows dynamic port 0
   const vbsAuto = buildWindowsVbsContent('C:\\Apps\\Antigravity.exe', 0);
   assert.match(vbsAuto, /--remote-debugging-port=0/);
@@ -242,9 +242,10 @@ test('dynamic port 0 works on Windows & macOS launchers and DevToolsActivePort d
   });
   assert.ok(linuxDirs.some((d) => /\.config[\\/]Antigravity$/.test(d)));
 
-  // 4. DevToolsActivePort reading + priority ordering + stale-port fallback
+  // 4. Missing or stale dynamic port files must never trigger a probe of another app.
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-hud-dtap-'));
   try {
+    assert.deepEqual(resolveCandidateCdpPorts(0, { userDataDirs: [tmpDir] }), []);
     fs.writeFileSync(
       path.join(tmpDir, 'DevToolsActivePort'),
       '13498\n/devtools/browser/test-uuid\n',
@@ -255,7 +256,8 @@ test('dynamic port 0 works on Windows & macOS launchers and DevToolsActivePort d
     assert.equal(active.wsPath, '/devtools/browser/test-uuid');
 
     const candidates = resolveCandidateCdpPorts(0, { userDataDirs: [tmpDir] });
-    assert.deepEqual(candidates, [13498, 9229]);
+    assert.deepEqual(candidates, [13498]);
+    assert.deepEqual(resolveCandidateCdpPorts(9333, { userDataDirs: [tmpDir] }), [9333]);
 
     // Case A: Dynamic port 13498 is live -> immediately selected
     const liveRes = await discoverCdpTargets(0, {
@@ -269,16 +271,18 @@ test('dynamic port 0 works on Windows & macOS launchers and DevToolsActivePort d
     assert.equal(liveRes.port, 13498);
     assert.equal(liveRes.targets.length, 1);
 
-    // Case B: Stale DevToolsActivePort (13498 dead), old shortcut on 9229 is live -> falls back cleanly
-    const fallbackRes = await discoverCdpTargets(0, {
+    // Case B: Antigravity is restarting and another app owns the legacy port.
+    const probes = [];
+    const stale = await discoverCdpTargets(0, {
       userDataDirs: [tmpDir],
-      listTargetsImpl: async (p) =>
-        p === 9229
-          ? { ok: true, status: 200, port: p, targets: [{ id: 't2', url: 'https://127.0.0.1:3921/' }] }
-          : { ok: false, status: 0, port: p, targets: [], error: 'ECONNREFUSED' },
+      listTargetsImpl: async (p) => {
+        probes.push(p);
+        return { ok: false, status: 0, port: p, targets: [], error: 'ECONNREFUSED' };
+      },
     });
-    assert.equal(fallbackRes.ok, true);
-    assert.equal(fallbackRes.port, 9229);
+    assert.deepEqual(probes, [13498]);
+    assert.equal(stale.ok, false);
+    assert.deepEqual(stale.targets, []);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

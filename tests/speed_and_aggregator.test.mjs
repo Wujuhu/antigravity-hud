@@ -410,6 +410,30 @@ test('matchModelToQuotaGroupKey maps Gemini, Claude/GPT, and Argon correctly', (
   assert.equal(matchModelToQuotaGroupKey('gemini-4-neon-high'), 'gemini');
 });
 
+test('weekly exhaustion supplies only a 5h display value, never a reset time or estimated bucket', () => {
+  const quotaFor = (remainingFraction) => assembleHudSnapshot({
+    quotaSummary: {
+      available: true,
+      groups: [{
+        key: 'gemini',
+        buckets: [
+          { window: '5h', disabled: true, remainingPct: 37 },
+          { window: 'weekly', remainingPct: 0, remainingFraction, remainingMs: 72_000_000 },
+        ],
+      }],
+    },
+  }).quota;
+
+  const depleted = quotaFor(0);
+  assert.equal(depleted.primaryBucketLabel, '5h');
+  assert.equal(depleted.activeFiveHourPct, 0);
+  assert.equal(depleted.activeFiveHourRemainingMs, null);
+  assert.equal(depleted.activeWeeklyRemainingMs, 72_000_000);
+  assert.equal(depleted.groups[0].fiveHour, null);
+  assert.equal(depleted.groups[0].buckets.length, 1);
+  assert.equal(quotaFor(0.001).activeFiveHourPct, null);
+});
+
 test('assembleHudSnapshot merges breakdown, cache ratios, manual cap override, and active quota group', () => {
   const breakdown = buildBreakdownCategories(
     {

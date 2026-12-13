@@ -31,6 +31,10 @@ const QUOTA_GROUP_META = {
   argon: { order: 2, supportsFiveHour: false },
 };
 
+export function supportsFiveHourQuota(group) {
+  return QUOTA_GROUP_META[group?.key]?.supportsFiveHour ?? Boolean(group?.fiveHour);
+}
+
 // Built-in fallback API-equivalent rates in USD per 1M tokens
 export const RATE_TABLE = {
   'gemini-4-carbon': { inPerM: 4, outPerM: 20, crPerM: 0.2 },
@@ -791,11 +795,19 @@ function computeBucketQuotaEstimate({ actual, bucket, anchor, windowKind }) {
       ? Math.max(0, Math.min(1, anchorFrac - currentFrac))
       : null;
 
+  const actualTokens = actual.tokens || 0;
+  const actualCostUsd = Number(Number(actual.costUsd || 0).toFixed(2));
   let estimatedTotalTokens = null;
   let estimatedTotalCostUsd = null;
   let confidence = 'insufficient';
 
-  if (
+  // At exact weekly exhaustion the local cycle total is already known, even for a partial anchor.
+  const isActualTotal = windowKind === 'weekly' && currentFrac === 0;
+  if (isActualTotal) {
+    estimatedTotalTokens = actualTokens;
+    estimatedTotalCostUsd = actualCostUsd;
+    confidence = actualTokens > 0 ? 'high' : 'insufficient';
+  } else if (
     deltaUsedFrac !== null &&
     deltaUsedFrac >= MIN_USED_FRACTION_FOR_EXTRAPOLATION &&
     deltaUsedFrac <= MAX_USED_FRACTION_FOR_EXTRAPOLATION &&
@@ -811,13 +823,14 @@ function computeBucketQuotaEstimate({ actual, bucket, anchor, windowKind }) {
 
   return {
     window: windowKind,
-    actualTokens: actual.tokens || 0,
-    actualCostUsd: Number(Number(actual.costUsd || 0).toFixed(2)),
+    actualTokens,
+    actualCostUsd,
     remainingPct: currentFrac !== null ? Number((currentFrac * 100).toFixed(1)) : null,
     usedPct: deltaUsedPctExact,
     deltaUsedFraction: deltaUsedFrac !== null ? Number(deltaUsedFrac.toFixed(6)) : null,
     anchorFraction: anchorFrac,
     anchorReason: anchor?.reason || 'natural_window',
+    isActualTotal,
     estimatedTotalTokens,
     estimatedTotalCostUsd,
     confidence,
@@ -858,9 +871,7 @@ export function buildWeeklyQuotaEstimates(weeklyUsage, quotaGroups = [], anchors
       windowKind: 'weekly',
     });
 
-    const groupMeta = QUOTA_GROUP_META[grp.key];
-    const hasFiveHour = groupMeta ? groupMeta.supportsFiveHour : Boolean(grp.fiveHour);
-    const fhEst = hasFiveHour
+    const fhEst = supportsFiveHourQuota(grp)
       ? computeBucketQuotaEstimate({
           actual: actualFiveHour,
           bucket: grp.fiveHour || null,

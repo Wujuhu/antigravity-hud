@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  listCdpTargets,
   pushExpressionToTargets,
   removeExpressionFromInjectedPorts,
 } from '../sidecars/agy_hud/backend/cdp_bridge.mjs';
@@ -11,6 +12,44 @@ function mockWebSocket(t, socketClass) {
   Object.defineProperty(globalThis, 'WebSocket', { configurable: true, writable: true, value: socketClass });
   t.after(() => Object.defineProperty(globalThis, 'WebSocket', original));
 }
+
+test('a reused port only exposes Antigravity main windows to the HUD', async (t) => {
+  const hostPage = {
+    type: 'page', title: 'Workspace - Antigravity', url: 'http://127.0.0.1:6277/',
+    webSocketDebuggerUrl: 'ws://127.0.0.1:6274/devtools/page/1',
+  };
+  const pages = [
+    hostPage,
+    { ...hostPage, url: 'https://localhost:6277/c/123', title: 'Antigravity' },
+    { ...hostPage, url: 'app://-/index.html', title: 'Codex' },
+    { ...hostPage, url: 'app://-/index.html' },
+    { ...hostPage, url: 'file:///other/index.html' },
+    { ...hostPage, url: 'https://example.org/' },
+    { ...hostPage, url: 'http://localhost:6277/agy_hud/' },
+    { ...hostPage, title: 'Antigravity HUD setup - Codex' },
+    { ...hostPage, type: 'iframe' },
+    { ...hostPage, type: 'webview' },
+    { ...hostPage, webSocketDebuggerUrl: 'ws://127.0.0.1:9229/devtools/page/2' },
+  ];
+  t.mock.method(globalThis, 'fetch', async () => Response.json(pages));
+  const result = await listCdpTargets(6274);
+  assert.deepEqual(result.targets, pages.slice(0, 2));
+});
+
+test('preselected targets cannot bypass the host check or receive a HUD snapshot', async () => {
+  let snapshots = 0;
+  const result = await pushExpressionToTargets({
+    port: 9229,
+    targetsOverride: [{
+      type: 'page', title: 'Codex', url: 'app://-/index.html',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:9229/devtools/page/id',
+    }],
+    buildExpressionForTarget: () => { snapshots += 1; return ''; },
+  });
+  assert.equal(snapshots, 0);
+  assert.equal(result.targetCount, 0);
+  assert.equal(result.connected, false);
+});
 
 test('a WebSocket opening after CDP is disabled cannot send the old injection', async (t) => {
   const connected = Promise.withResolvers();
@@ -43,7 +82,10 @@ test('a WebSocket opening after CDP is disabled cannot send the old injection', 
   const pending = pushExpressionToTargets({
     port: 43121,
     injectedPorts,
-    targetsOverride: [{ url: 'http://127.0.0.1', webSocketDebuggerUrl: 'ws://127.0.0.1/devtools/page/id' }],
+    targetsOverride: [{
+      type: 'page', title: 'Antigravity', url: 'http://127.0.0.1:6277/',
+      webSocketDebuggerUrl: 'ws://127.0.0.1:43121/devtools/page/id',
+    }],
     expression: 'mountHud()',
     shouldEvaluate: () => enabled,
   });

@@ -9,11 +9,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  DEFAULT_CDP_PORT,
-  LEGACY_DEFAULT_CDP_PORT,
-  normalizeCdpPort,
-} from './config.mjs';
+import { DEFAULT_CDP_PORT, normalizeCdpPort } from './config.mjs';
 
 export function getDefaultAntigravityUserDataDirs({
   platform = process.platform,
@@ -74,30 +70,17 @@ export function readDevToolsActivePort({
 }
 
 /**
- * Build ordered, deduplicated list of CDP ports to probe:
- *   1. Active dynamic port from `DevToolsActivePort` (highest priority)
- *   2. Configured fixed port (if > 0)
- *   3. Legacy default fixed port 9229 (backward compatibility with old shortcuts)
+ * Use only the selected launch mode. If Antigravity is restarting, wait for
+ * its port file instead of guessing a port that another app may own.
  */
 export function resolveCandidateCdpPorts(
   configuredPort = DEFAULT_CDP_PORT,
   { userDataDirs = null, platform = process.platform, env = process.env, homedir = os.homedir() } = {},
 ) {
-  const out = [];
-  const add = (p) => {
-    const n = Number(p);
-    if (Number.isInteger(n) && n >= 1 && n <= 65535 && !out.includes(n)) {
-      out.push(n);
-    }
-  };
-
+  const fixed = normalizeCdpPort(configuredPort, DEFAULT_CDP_PORT);
+  if (fixed > 0) return [fixed];
   const active = readDevToolsActivePort({ userDataDirs, platform, env, homedir });
-  if (active?.port) add(active.port);
-
-  const cfgPort = normalizeCdpPort(configuredPort, DEFAULT_CDP_PORT);
-  if (cfgPort > 0) add(cfgPort);
-  add(LEGACY_DEFAULT_CDP_PORT);
-  return out;
+  return active ? [active.port] : [];
 }
 
 const CONV_URL_PATH_RE = /\/c\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
@@ -113,60 +96,33 @@ export function extractConversationIdFromUrl(url = '') {
   return '';
 }
 
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+
 export function isAntigravityAppTarget(target) {
-  if (!target || !target.webSocketDebuggerUrl) return false;
-  const tType = String(target.type || '').toLowerCase();
-  if (tType !== 'page' && tType !== 'webview' && tType !== 'iframe') return false;
-
-  const url = String(target.url || '').trim();
-  const low = url.toLowerCase();
+  if (target?.type !== 'page' || !target.webSocketDebuggerUrl) return false;
   const title = String(target.title || '').trim();
-  const lowTitle = title.toLowerCase();
-  if (!low) return false;
+  if (!/(?:^|\s[-–—|]\s)Antigravity$/i.test(title)) return false;
 
-  if (
-    low.startsWith('devtools://') ||
-    low.startsWith('chrome-extension://') ||
-    low.startsWith('chrome://') ||
-    low.startsWith('about:') ||
-    low.startsWith('blob:') ||
-    low.startsWith('data:') ||
-    low.startsWith('plugin://')
-  ) {
-    return false;
+  const url = URL.parse(target.url);
+  if (!url || url.username || url.password || /\/agy_hud|sidecar:\/\//i.test(url.href)) return false;
+  if (url.protocol === 'file:') {
+    // Older builds use an index page inside the Antigravity application directory.
+    return !url.host && /\/antigravity(?:\.app)?\/(?:.*\/)?index\.html$/i.test(url.pathname);
   }
-
-  // Never inject into AGY HUD's own sidecar settings panel or other sidecars
-  if (
-    lowTitle === 'agy hud' ||
-    low.includes('/agy_hud') ||
-    low.includes('sidecar://')
-  ) {
-    return false;
-  }
-
-  const isLoopbackHttp =
-    low.startsWith('https://127.0.0.1:') ||
-    low.startsWith('https://localhost:') ||
-    low.startsWith('http://127.0.0.1:') ||
-    low.startsWith('http://localhost:');
-  if (isLoopbackHttp) {
-    if (tType !== 'page') return false;
-    return (
-      lowTitle === 'antigravity' ||
-      lowTitle.endsWith(' - antigravity') ||
-      lowTitle.includes('antigravity')
-    );
-  }
-
-  if (low.startsWith('https://') || low.startsWith('http://')) {
-    return false;
-  }
-
-  return true;
+  return (url.protocol === 'http:' || url.protocol === 'https:') &&
+    LOOPBACK_HOSTS.has(url.hostname) && Boolean(url.port);
 }
 
-export async function listCdpTargets(port = LEGACY_DEFAULT_CDP_PORT, { host = '127.0.0.1', timeoutMs = 1500 } = {}) {
+function targetsForPort(targets, port) {
+  return targets.filter((target) => {
+    if (!isAntigravityAppTarget(target)) return false;
+    const socket = URL.parse(target.webSocketDebuggerUrl);
+    return socket?.protocol === 'ws:' && LOOPBACK_HOSTS.has(socket.hostname) &&
+      Number(socket.port) === port && socket.pathname.startsWith('/devtools/page/');
+  });
+}
+
+export async function listCdpTargets(port, { host = '127.0.0.1', timeoutMs = 1500 } = {}) {
   const p = Number(port);
   if (!Number.isInteger(p) || p < 1 || p > 65535) {
     return { ok: false, status: 0, port: 0, targets: [], error: '无效的 CDP 端口' };
@@ -176,6 +132,7 @@ export async function listCdpTargets(port = LEGACY_DEFAULT_CDP_PORT, { host = '1
   try {
     const res = await fetch(`http://${host}:${p}/json/list`, {
       signal: controller.signal,
+      redirect: 'error',
       headers: { Connection: 'close' },
     });
     if (!res.ok) {
@@ -183,7 +140,7 @@ export async function listCdpTargets(port = LEGACY_DEFAULT_CDP_PORT, { host = '1
     }
     const raw = await res.json();
     const list = Array.isArray(raw) ? raw : [];
-    const targets = list.filter(isAntigravityAppTarget);
+    const targets = targetsForPort(list, p);
     return { ok: true, status: res.status, port: p, targets, totalTargets: list.length };
   } catch (err) {
     return {
@@ -198,10 +155,6 @@ export async function listCdpTargets(port = LEGACY_DEFAULT_CDP_PORT, { host = '1
   }
 }
 
-/**
- * Probe candidate CDP ports (`DevToolsActivePort` first, then configured/legacy port)
- * and return the first live endpoint serving Antigravity targets.
- */
 export async function discoverCdpTargets(
   configuredPort = DEFAULT_CDP_PORT,
   {
@@ -221,30 +174,12 @@ export async function discoverCdpTargets(
     homedir,
   });
 
-  let emptyOkFallback = null;
-  let lastError = '';
-
-  for (const candPort of candidates) {
-    const res = await listTargetsImpl(candPort, { host, timeoutMs });
-    if (res.ok && Array.isArray(res.targets) && res.targets.length > 0) {
-      return { ...res, port: candPort, triedPorts: candidates };
-    }
-    if (res.ok && !emptyOkFallback) {
-      emptyOkFallback = { ...res, port: candPort, triedPorts: candidates };
-    } else if (res.error) {
-      lastError = res.error;
-    }
+  const [port] = candidates;
+  if (!port) {
+    return { ok: false, status: 0, port: 0, targets: [], triedPorts: [], error: 'CDP 调试端口未就绪' };
   }
-
-  if (emptyOkFallback) return emptyOkFallback;
-  return {
-    ok: false,
-    status: 0,
-    port: candidates[0] || 0,
-    targets: [],
-    triedPorts: candidates,
-    error: lastError || 'CDP 调试端口未就绪',
-  };
+  const result = await listTargetsImpl(port, { host, timeoutMs });
+  return { ...result, port, triedPorts: candidates };
 }
 
 export function cdpEvaluate(wsUrl, expression, { timeoutMs = 2500, shouldEvaluate = () => true, onSent } = {}) {
@@ -354,7 +289,7 @@ export async function pushExpressionToTargets({
   shouldEvaluate = () => true,
 } = {}) {
   const discovery = targetsOverride
-    ? { ok: true, port, targets: targetsOverride }
+    ? { ok: true, port, targets: targetsForPort(targetsOverride, port) }
     : await (exactPort ? listCdpTargets : discoverCdpTargets)(port, { timeoutMs: Math.min(timeoutMs, 1500) });
   const activePort = discovery.port || port;
   if (!discovery.ok) {

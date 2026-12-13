@@ -107,6 +107,23 @@ test('buildWeeklyQuotaEstimates triggers at >= 1% net change using exact floatin
   assert.equal(est.groups[1].estimatedTotalTokens, null);
 });
 
+test('an exhausted week reports the recorded cycle totals, independent of the starting fraction', () => {
+  const usage = {
+    byGroup: { gemini: { tokens: 123_450_000, costUsd: 123.4 } },
+    byGroupFiveHour: { gemini: { tokens: 7_500_000, costUsd: 4.25 } },
+  };
+  const groups = [{ key: 'gemini', label: 'Gemini', weekly: { remainingFraction: 0 } }];
+  for (const anchorFraction of [1, 0.6]) {
+    const estimate = buildWeeklyQuotaEstimates(usage, groups, { gemini: { anchorFraction } });
+    const [fiveHour, weekly] = estimate.groups[0].rows;
+    assert.equal(fiveHour.estimatedTotalTokens, null);
+    assert.equal(weekly.estimatedTotalTokens, 123_450_000);
+    assert.equal(weekly.estimatedTotalCostUsd, 123.4);
+    assert.equal(estimate.estimatedCombinedWeeklyTokens, 123_450_000);
+    assert.equal(estimate.estimatedCombinedWeeklyCostUsd, 123.4);
+  }
+});
+
 test('quota anchors simultaneously handle natural resets, official manual resets, and partial top-ups', () => {
   const now1 = Date.parse('2026-11-22T10:00:00.000Z');
   const reset1 = Date.parse('2026-11-26T10:00:00.000Z');

@@ -284,9 +284,10 @@
             const rowNum = idx + 1;
             const tip = escHtml(`${g.label} · ${windowTipMap[r.window] || '额度估算'}`);
             const actualText = escHtml(`${fmtTok(r.actualTokens)} · ${fmtUsd(r.actualCostUsd)}`);
+            const prefix = r.isActualTotal ? '' : '≈ ';
             const estPart = escHtml(
               r.estimatedTotalTokens != null
-                ? `≈ ${fmtTok(r.estimatedTotalTokens)} · ${fmtUsd(r.estimatedTotalCostUsd)}`
+                ? `${prefix}${fmtTok(r.estimatedTotalTokens)} · ${fmtUsd(r.estimatedTotalCostUsd)}`
                 : r.usedPct != null
                   ? `${r.usedPct}%`
                   : '--',

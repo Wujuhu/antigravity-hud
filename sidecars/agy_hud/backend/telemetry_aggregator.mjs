@@ -13,6 +13,7 @@ import {
   buildWeeklyQuotaEstimates,
   estimateTurnCostUsd,
   scanWeeklyLocalUsage,
+  supportsFiveHourQuota,
 } from './weekly_usage.mjs';
 
 /**
@@ -306,11 +307,12 @@ export function assembleHudSnapshot({
     normalizedQuotaGroups.find((g) => g.isActive) ||
     normalizedQuotaGroups[0] ||
     null;
-  // Pick primary bucket for pill display (prefer 5h, else first available bucket for Pro/Free tiers)
-  const primaryBucket =
-    activeNormalized?.fiveHour ||
-    activeNormalized?.buckets?.[0] ||
-    null;
+  // Buckets are sorted 5h first. Never borrow the weekly percentage or reset time.
+  let primaryBucket = activeNormalized?.buckets.find((b) => b.window !== 'weekly' && b.remainingPct != null);
+  if (!primaryBucket && activeNormalized?.weekly?.remainingFraction === 0 && supportsFiveHourQuota(activeNormalized)) {
+    // The server can hide 5h after weekly exhaustion. Keep the fallback out of the estimator.
+    primaryBucket = { label: '5h', remainingPct: 0 };
+  }
 
   const weeklyEstimate = weeklyUsage
     ? buildWeeklyQuotaEstimates(weeklyUsage, normalizedQuotaGroups)

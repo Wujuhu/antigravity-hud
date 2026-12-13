@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { setImmediate as flush } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
+import { buildWeeklyQuotaEstimates } from '../sidecars/agy_hud/backend/weekly_usage.mjs';
 import {
   compareSemver,
   createUpdateCheckRunner,
@@ -47,6 +48,7 @@ function openPanel() {
     apply: element('btnApplyUpdate'),
     check: element('btnCheckUpdate'),
     status: element('updateStatusText'),
+    weekly: element('weeklyEstimateBody'),
     poll,
     take(path) {
       const request = requests.shift();
@@ -59,6 +61,24 @@ function openPanel() {
     },
   };
 }
+
+test('the panel shows weekly consumption verbatim at exhaustion and resumes estimates after reset', async () => {
+  const panel = openPanel();
+  const state = (remainingFraction) => ({
+    ...payload(1, null),
+    snapshot: {
+      weeklyEstimate: buildWeeklyQuotaEstimates(
+        { byGroup: { gemini: { tokens: 123_450_000, costUsd: 123.4 } } },
+        [{ key: 'gemini', label: 'Gemini', weekly: { remainingFraction } }],
+      ),
+    },
+  });
+  await panel.take('/api/state')(state(0));
+  assert.match(panel.weekly.innerHTML, /class="wk-row-est"[^>]*周额度估算">123\.45M · \$123\.4<\/span>/);
+  panel.poll();
+  await panel.take('/api/state')(state(0.5));
+  assert.match(panel.weekly.innerHTML, /class="wk-row-est"[^>]*周额度估算">≈ 246\.90M · \$246\.8<\/span>/);
+});
 
 test('a delayed poll cannot restore an update or its error after a manual 404', async () => {
   const panel = openPanel();

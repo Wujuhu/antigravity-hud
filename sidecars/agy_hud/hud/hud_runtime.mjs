@@ -681,6 +681,10 @@ export function buildHudInjectExpression(snapshot, config) {
 
       for (var k = 0; k < activeIds.length && segments.length < maxCount; k++) {
         var id = activeIds[k];
+        // Keep weekly-only plans visible without rendering the same quota twice.
+        if (id === 'quota' && qta.activeFiveHourPct == null && !activeIds.includes('weeklyQuota')) {
+          id = 'weeklyQuota';
+        }
         if (id === 'context') {
           var ctxText = fmt === 'tokens'
             ? fmtTok(ctx.usedTokens)

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
+import { assembleHudSnapshot } from '../sidecars/agy_hud/backend/telemetry_aggregator.mjs';
 import {
   HUD_POPOVER_ID,
   HUD_ROOT_ID,
@@ -432,8 +433,9 @@ test('compact summaries follow committed bubble and pane metadata and ignore HUD
   assert.equal(body.querySelectorAll(barSelector).length, 0);
 });
 
-test('the HUD uses one session token total and removal cancels pending sidebar work', () => {
-  const { body, document, window, timers, listeners, inject, remove } = setupHud();
+function setupComposer() {
+  const hud = setupHud();
+  const { body, window } = hud;
   window.innerWidth = 800;
   window.innerHeight = 600;
   const card = element('div');
@@ -452,6 +454,33 @@ test('the HUD uses one session token total and removal cancels pending sidebar w
     () => ({ left: 600, right: 640, top: 550, bottom: 580, width: 40, height: 30 });
   mode.textContent = 'Turbo';
   send.textContent = 'Send';
+  return { ...hud, sidebar };
+}
+
+test('the composer keeps 5h and weekly labels distinct when the server omits the 5h bucket', () => {
+  const { document, inject } = setupComposer();
+  function render(buckets, key = 'gemini', showWeekly = true) {
+    const snapshot = assembleHudSnapshot({
+      quotaSummary: { available: true, groups: [{ key, buckets }] },
+    });
+    inject('active', [], snapshot, {
+      pillItems: [{ id: 'quota', enabled: true }, { id: 'weeklyQuota', enabled: showWeekly }],
+    });
+    return document.getElementById(HUD_ROOT_ID).innerHTML.replace(/<[^>]+>/g, '');
+  }
+  const exhausted = { window: 'weekly', remainingPct: 0 };
+  const available = { window: 'weekly', remainingPct: 52 };
+  assert.equal(render([exhausted]), '5h 0%·周 0%');
+  assert.equal(render([exhausted], 'gpt_claude', false), '5h 0%');
+  assert.equal(render([exhausted], 'argon'), '周 0%');
+  assert.equal(render([available]), '周 52%');
+  assert.equal(render([available], 'argon', false), '周 52%');
+  assert.equal(render([{ window: 'other', rawWindow: 'daily', remainingPct: 25 }, available]), '日 25%·周 52%');
+  assert.equal(render([{ window: '5h', remainingPct: 45 }, exhausted]), '5h 45%·周 0%');
+});
+
+test('the HUD uses one session token total and removal cancels pending sidebar work', () => {
+  const { document, window, timers, listeners, inject, remove, sidebar } = setupComposer();
   let sidebarClicks = 0;
   sidebar.click = () => { sidebarClicks += 1; };
 
